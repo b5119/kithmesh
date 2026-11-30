@@ -2681,4 +2681,122 @@ mod tests {
         shutdown_tx.send(()).unwrap();
         server_handle.await.unwrap().unwrap();
     }
+
+    /// Serves `svc` on a loopback port and returns a connected client. The
+    /// server task ends with the test's runtime.
+    async fn serve_loopback(
+        svc: FileServiceImpl,
+    ) -> nexus_proto::fs::v1::file_service_client::FileServiceClient<tonic::transport::Channel>
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binding test listener");
+        let addr = listener.local_addr().expect("getting local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(FileServiceServer::new(svc))
+                .serve_with_incoming(incoming),
+        );
+        nexus_proto::fs::v1::file_service_client::FileServiceClient::connect(format!(
+            "http://{addr}"
+        ))
+        .await
+        .expect("connecting to test server")
+    }
+
+    /// The chunks the client sends for `data`: metadata on the first, and a
+    /// single data-less metadata chunk for an empty file.
+    fn stream_chunks(path: &str, data: &[u8], device: &str) -> Vec<WriteFileChunk> {
+        let mut pieces: Vec<Vec<u8>> = data.chunks(CHUNK_SIZE).map(<[u8]>::to_vec).collect();
+        if pieces.is_empty() {
+            pieces.push(Vec::new());
+        }
+        pieces
+            .into_iter()
+            .enumerate()
+            .map(|(i, data)| WriteFileChunk {
+                path: if i == 0 {
+                    path.to_string()
+                } else {
+                    String::new()
+                },
+                clock: if i == 0 { pclock(&[(device, 1)]) } else { None },
+                writer_device_id: if i == 0 {
+                    device.to_string()
+                } else {
+                    String::new()
+                },
+                data,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn streaming_write_with_partial_final_chunk_is_byte_exact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = serve_loopback(svc(tmp.path())).await;
+        // Over tonic's 4 MB message limit, and not a multiple of CHUNK_SIZE.
+        let data: Vec<u8> = (0..5 * 1024 * 1024 + 123)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let chunks = stream_chunks("odd.bin", &data, "a");
+        assert_eq!(chunks.last().unwrap().data.len(), 123);
+
+        let resp = client
+            .write_file_stream(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(resp.result, write_file_response::Result::Applied as i32);
+        assert!(std::fs::read(tmp.path().join("odd.bin")).unwrap() == data);
+    }
+
+    #[tokio::test]
+    async fn streaming_write_of_empty_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = serve_loopback(svc(tmp.path())).await;
+
+        let resp = client
+            .write_file_stream(tokio_stream::iter(stream_chunks("empty.bin", &[], "a")))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(resp.result, write_file_response::Result::Applied as i32);
+        let meta = std::fs::metadata(tmp.path().join("empty.bin")).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_streaming_writes_keep_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut first = serve_loopback(svc(tmp.path())).await;
+        let mut second = first.clone();
+        let data_a = vec![b'a'; 5 * 1024 * 1024 + 1];
+        let data_b = vec![b'b'; 5 * 1024 * 1024 + 2];
+
+        let (a, b) = tokio::join!(
+            first.write_file_stream(tokio_stream::iter(stream_chunks("f.bin", &data_a, "a"))),
+            second.write_file_stream(tokio_stream::iter(stream_chunks("f.bin", &data_b, "b"))),
+        );
+        let (a, b) = (a.unwrap().into_inner(), b.unwrap().into_inner());
+
+        // Whichever commits first is applied; the other becomes a conflict copy.
+        let applied = write_file_response::Result::Applied as i32;
+        let conflict = write_file_response::Result::Conflict as i32;
+        let (loser, kept, copied) = if a.result == applied {
+            assert_eq!(b.result, conflict);
+            (b, data_a, data_b)
+        } else {
+            assert_eq!((a.result, b.result), (conflict, applied));
+            (a, data_b, data_a)
+        };
+        assert!(std::fs::read(tmp.path().join("f.bin")).unwrap() == kept);
+        assert!(std::fs::read(tmp.path().join(&loser.conflict_path)).unwrap() == copied);
+        // No temp files left behind: only the original and the conflict copy.
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
 }
