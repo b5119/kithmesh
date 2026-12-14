@@ -58,7 +58,18 @@ checking what the app ships.
    not kill it, and shows the user what is being shared. Sharing is opt-in per
    directory tree the user picks with `ACTION_OPEN_DOCUMENT_TREE`; the persisted
    URI permission is the scope.
-7. **Order of work:** (a) `SafStorage` against a fake `SafIo`, so it is testable on
+7. **Prerequisite: split the conflict logic out of `FileServiceImpl`.** Review of
+   this ADR found that the claim "one implementation of conflict logic" does not
+   hold today. `Storage` is a high-level trait whose mutations include conflict
+   detection, tombstones and conflict copies, and the only implementation
+   (`StorageHost` over `FileServiceImpl` in `host.rs`) has that logic interleaved
+   with `tokio::fs` calls. A `SafStorage` written against `Storage` would have to
+   reimplement all of it. So before any Android code, introduce a low-level
+   backend trait (list, stat, open read/write, create, remove, rename, plus the
+   clock and tombstone stores) and move the clock comparison, tombstone and
+   conflict-copy rules into a generic layer over it. The local-directory backend
+   keeps the existing behaviour; the existing `host.rs` tests must pass unchanged.
+8. **Order of work:** (0) the split above; (a) `SafStorage` against a fake `SafIo`, so it is testable on
    the host with `cargo test`; (b) the Kotlin `SafIo` plus an instrumented test on
    the emulator; (c) the foreground service and tree picker; (d) a real-device run
    of the Dell mount against the phone, with results recorded in the README only
