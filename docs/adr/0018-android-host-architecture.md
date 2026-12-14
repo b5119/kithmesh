@@ -116,3 +116,13 @@ conflict rules for any backend and implements `Storage`. `FileServiceImpl` and
 All existing `host.rs` tests pass through that stack. One behaviour change:
 whole-file writes now stage to a temp file and rename into place, like streaming
 writes always did, instead of writing the destination in place.
+
+## Update: step 1 done
+
+`SafBackend<I: SafIo>` (`saf_backend.rs`) implements `Backend` over a small
+path-based `SafIo` interface that the Kotlin side will implement; data moves as
+file descriptors. The conformance tests in `synced.rs` now run against both the
+local backend and `SafBackend` over a directory-backed fake, and all pass, so the
+two resolve conflicts identically. SAF has no atomic replace, so a commit copies
+the staged data into the document and a crash mid-copy can leave a partial file.
+The JNI export of `SafIo` and the Kotlin implementation are the next steps.

@@ -555,114 +555,137 @@ impl<B: Backend> Storage for Synced<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::local_fs::LocalFs;
+    use crate::saf_backend::{fake::DirSaf, SafBackend};
 
-    fn host(dir: &std::path::Path) -> Synced<LocalFs> {
-        let root = dir.join("root");
-        std::fs::create_dir(&root).unwrap();
-        Synced::open(LocalFs::new(&root).unwrap(), dir).unwrap()
+    fn local(root: &std::path::Path, state: &std::path::Path) -> impl Storage {
+        Synced::open(LocalFs::new(root).unwrap(), state).unwrap()
     }
 
-    fn clock(device: &str, n: u64) -> VectorClock {
-        VectorClock([(device.to_string(), n)].into_iter().collect())
+    fn saf(root: &std::path::Path, state: &std::path::Path) -> impl Storage {
+        let cache = state.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        Synced::open(SafBackend::new(DirSaf::new(root), &cache), state).unwrap()
     }
 
-    #[tokio::test]
-    async fn write_list_stat_and_ranged_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = host(dir.path());
-        let made = s.mkdir_file("/d", &clock("a", 1), "a").await.unwrap();
-        assert_eq!(made.result, MkdirResult::Applied);
-        // Larger than one 64 KiB chunk, so the read has to reassemble.
-        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let wrote = s
-            .write_file("/d/f", &data, &clock("a", 1), "a")
-            .await
-            .unwrap();
-        assert_eq!(wrote.result, WriteResult::Applied);
+    /// The same behavioural tests run against every backend, so the Nexus
+    /// rules cannot differ between a local directory and an Android tree.
+    macro_rules! conformance {
+        ($name:ident, $make:ident) => {
+            mod $name {
+                use super::*;
 
-        let list = s.list_dir("/d").await.unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].name, "f");
+                fn host(dir: &std::path::Path) -> impl Storage {
+                    let root = dir.join("root");
+                    std::fs::create_dir(&root).unwrap();
+                    $make(&root, dir)
+                }
 
-        let (found, stored) = s.stat("/d/f").await.unwrap().unwrap();
-        assert_eq!(found.size_bytes, data.len() as u64);
-        assert_eq!(stored.0, clock("a", 1).0);
+                fn clock(device: &str, n: u64) -> VectorClock {
+                    VectorClock([(device.to_string(), n)].into_iter().collect())
+                }
 
-        let part = s.read_file("/d/f", 65_000, 70_000).await.unwrap();
-        assert_eq!(part, data[65_000..135_000]);
+                #[tokio::test]
+                async fn write_list_stat_and_ranged_read() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    let made = s.mkdir_file("/d", &clock("a", 1), "a").await.unwrap();
+                    assert_eq!(made.result, MkdirResult::Applied);
+                    // Larger than one 64 KiB chunk, so the read has to reassemble.
+                    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+                    let wrote = s
+                        .write_file("/d/f", &data, &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+                    assert_eq!(wrote.result, WriteResult::Applied);
+
+                    let list = s.list_dir("/d").await.unwrap();
+                    assert_eq!(list.len(), 1);
+                    assert_eq!(list[0].name, "f");
+
+                    let (found, stored) = s.stat("/d/f").await.unwrap().unwrap();
+                    assert_eq!(found.size_bytes, data.len() as u64);
+                    assert_eq!(stored.0, clock("a", 1).0);
+
+                    let part = s.read_file("/d/f", 65_000, 70_000).await.unwrap();
+                    assert_eq!(part, data[65_000..135_000]);
+                }
+
+                #[tokio::test]
+                async fn concurrent_write_keeps_both() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    s.write_file("f", b"one", &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+                    let second = s
+                        .write_file("f", b"two", &clock("b", 1), "b")
+                        .await
+                        .unwrap();
+                    assert_eq!(second.result, WriteResult::Conflict);
+                    let copy = second.conflict_path.unwrap();
+                    assert_eq!(s.read_file("f", 0, 100).await.unwrap(), b"one");
+                    assert_eq!(s.read_file(&copy, 0, 100).await.unwrap(), b"two");
+                }
+
+                #[tokio::test]
+                async fn rename_then_delete() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    s.write_file("a", b"x", &clock("a", 1), "a").await.unwrap();
+                    let renamed = s.rename_file("a", "b", &clock("a", 2), "a").await.unwrap();
+                    assert_eq!(renamed.result, RenameResult::Renamed);
+                    assert!(s.stat("a").await.unwrap().is_none());
+                    let deleted = s.delete_file("b", &clock("a", 3), "a").await.unwrap();
+                    assert_eq!(deleted.result, DeleteResult::Deleted);
+                    assert!(s.stat("b").await.unwrap().is_none());
+                }
+
+                #[tokio::test]
+                async fn streamed_write_matches_content() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    let parts: Vec<Result<Vec<u8>>> =
+                        vec![Ok(b"hel".to_vec()), Ok(Vec::new()), Ok(b"lo".to_vec())];
+                    let out = s
+                        .write_file_stream("f", tokio_stream::iter(parts), &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+                    assert_eq!(out.result, WriteResult::Applied);
+                    assert_eq!(s.read_file("f", 0, 10).await.unwrap(), b"hello");
+                    let empty = s
+                        .write_file_stream("e", tokio_stream::iter(Vec::new()), &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+                    assert_eq!(empty.result, WriteResult::Applied);
+                    assert_eq!(s.stat("e").await.unwrap().unwrap().0.size_bytes, 0);
+                }
+
+                #[tokio::test]
+                async fn errors_keep_their_kind() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    let missing = s.list_dir("nope").await.unwrap_err();
+                    assert!(matches!(
+                        missing.downcast_ref::<StorageError>(),
+                        Some(StorageError::NotFound(_))
+                    ));
+                }
+
+                #[tokio::test]
+                async fn path_escape_is_rejected() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    assert!(s
+                        .write_file("../escape", b"x", &clock("a", 1), "a")
+                        .await
+                        .is_err());
+                    assert!(!dir.path().join("escape").exists());
+                }
+            }
+        };
     }
 
-    #[tokio::test]
-    async fn concurrent_write_keeps_both() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = host(dir.path());
-        s.write_file("f", b"one", &clock("a", 1), "a")
-            .await
-            .unwrap();
-        let second = s
-            .write_file("f", b"two", &clock("b", 1), "b")
-            .await
-            .unwrap();
-        assert_eq!(second.result, WriteResult::Conflict);
-        let copy = second.conflict_path.unwrap();
-        assert_eq!(s.read_file("f", 0, 100).await.unwrap(), b"one");
-        assert_eq!(s.read_file(&copy, 0, 100).await.unwrap(), b"two");
-    }
-
-    #[tokio::test]
-    async fn rename_then_delete() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = host(dir.path());
-        s.write_file("a", b"x", &clock("a", 1), "a").await.unwrap();
-        let renamed = s.rename_file("a", "b", &clock("a", 2), "a").await.unwrap();
-        assert_eq!(renamed.result, RenameResult::Renamed);
-        assert!(s.stat("a").await.unwrap().is_none());
-        let deleted = s.delete_file("b", &clock("a", 3), "a").await.unwrap();
-        assert_eq!(deleted.result, DeleteResult::Deleted);
-        assert!(s.stat("b").await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn streamed_write_matches_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = host(dir.path());
-        let parts: Vec<Result<Vec<u8>>> =
-            vec![Ok(b"hel".to_vec()), Ok(Vec::new()), Ok(b"lo".to_vec())];
-        let out = s
-            .write_file_stream("f", tokio_stream::iter(parts), &clock("a", 1), "a")
-            .await
-            .unwrap();
-        assert_eq!(out.result, WriteResult::Applied);
-        assert_eq!(s.read_file("f", 0, 10).await.unwrap(), b"hello");
-        let empty = s
-            .write_file_stream("e", tokio_stream::iter(Vec::new()), &clock("a", 1), "a")
-            .await
-            .unwrap();
-        assert_eq!(empty.result, WriteResult::Applied);
-        assert_eq!(s.stat("e").await.unwrap().unwrap().0.size_bytes, 0);
-    }
-
-    #[tokio::test]
-    async fn errors_keep_their_kind() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = host(dir.path());
-        let missing = s.list_dir("nope").await.unwrap_err();
-        assert!(matches!(
-            missing.downcast_ref::<StorageError>(),
-            Some(StorageError::NotFound(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn path_escape_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = host(dir.path());
-        assert!(s
-            .write_file("../escape", b"x", &clock("a", 1), "a")
-            .await
-            .is_err());
-        assert!(!dir.path().join("escape").exists());
-    }
+    conformance!(local_fs, local);
+    conformance!(saf_backend, saf);
 }

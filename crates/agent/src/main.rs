@@ -7,6 +7,9 @@ mod host;
 mod local_fs;
 mod pair_link;
 mod pairing;
+// Only the library uses the SAF backend; the binary compiles it for the shared tests.
+#[allow(dead_code)]
+mod saf_backend;
 mod storage;
 mod storage_service;
 mod synced;
