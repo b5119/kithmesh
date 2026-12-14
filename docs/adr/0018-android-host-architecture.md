@@ -1,0 +1,96 @@
+# ADR 0018: Android as a host — Rust core with a narrow Kotlin SAF callback
+
+## Status
+
+Proposed. Resolves the open question left in the "Update" section of ADR 0017.
+
+## Context
+
+Feature B ("the Dell mounts the phone's storage", issue #59) needs the phone to
+serve `FileService`. Since #58, the gRPC server is generic over the `Storage` trait
+(`StorageService<S>`), so a phone only has to provide a `Storage` implementation.
+Two ways to provide it were left open in ADR 0017:
+
+1. **Kotlin service.** A foreground service implements the gRPC server and the
+   storage in Kotlin.
+2. **Rust core, Kotlin callback.** The agent runs on the phone as a native library
+   (it already cross-compiles: the `android-check` CI job builds `nexus-agent` for
+   arm64). Rust serves gRPC; a small Kotlin interface does the SAF I/O.
+
+Facts that decide it:
+
+- **The Android app has no gRPC server.** Its dependencies are `grpc-okhttp`,
+  `grpc-android` and the `-lite` protobuf runtime, which are client-side. A Kotlin
+  server would need a server transport (`grpc-netty` is heavy and awkward on
+  Android; OkHttp has none) or a hand-written HTTP/2 server.
+- **Everything else the host needs already exists in Rust:** TLS and optional mTLS
+  (ADR 0004/0013), pairing and the token fallback, the trusted-peer store, mDNS
+  advertising (ADR 0015), vector clocks and conflict-copy handling
+  (ADR 0005–0011, 0016), streaming writes (ADR 0010). Reimplementing them in Kotlin
+  means a second copy of the part of Nexus that is easiest to get subtly wrong.
+- **The SAF I/O surface is small.** `ContentResolver` and `DocumentsContract` calls
+  for list, stat, open-for-read, open-for-write, create, delete, rename.
+- **SAF cannot be reached from Rust directly.** It is a Java API, so a bridge is
+  unavoidable; the question is only how thin it is.
+
+This reverses the earlier lean towards a Kotlin service, which was made before
+checking what the app ships.
+
+## Decision
+
+1. **Rust owns the protocol and all Nexus logic** on the phone: server, TLS, auth,
+   discovery, conflict detection, vector clocks, the on-disk clock store.
+2. **Kotlin owns only SAF I/O**, behind one interface (working name `SafIo`):
+   `list(uri)`, `stat(uri)`, `openRead(uri, offset)`, `openWrite(uri)`, `create`,
+   `delete`, `rename`. It holds no Nexus rules and no vector clocks.
+3. **The bridge uses file descriptors for bulk data.** Kotlin opens a
+   `ParcelFileDescriptor` through `ContentResolver.openFileDescriptor` and passes
+   `detachFd()` to Rust, which wraps it as a `std::fs::File`. File contents then
+   never cross JNI as byte arrays. Metadata calls (list, stat, create, delete,
+   rename) cross JNI as small values.
+4. **A new `SafStorage` type implements `Storage`** in `crates/android-browser`
+   (Android-only, `cfg(target_os = "android")`) on top of that interface. The
+   crate's JNI exports start returning real values instead of `NOT_IMPLEMENTED`.
+5. **Vector clocks are kept in a sidecar store in the app's private directory**,
+   keyed by document id, because SAF trees have nowhere to put them. The same
+   store carries conflict-copy bookkeeping.
+6. **A foreground service** (type `dataSync`) hosts the native agent so the OS does
+   not kill it, and shows the user what is being shared. Sharing is opt-in per
+   directory tree the user picks with `ACTION_OPEN_DOCUMENT_TREE`; the persisted
+   URI permission is the scope.
+7. **Order of work:** (a) `SafStorage` against a fake `SafIo`, so it is testable on
+   the host with `cargo test`; (b) the Kotlin `SafIo` plus an instrumented test on
+   the emulator; (c) the foreground service and tree picker; (d) a real-device run
+   of the Dell mount against the phone, with results recorded in the README only
+   after it works.
+
+## Consequences
+
+- One implementation of conflict logic, shared by laptop and phone hosts. The
+  `StorageHost` tests become the conformance suite: `SafStorage` must pass the same
+  behavioural cases against a fake.
+- The Kotlin surface is small enough to review in one sitting.
+- The phone ships a native library, so APK size and the NDK build pipeline become
+  part of the app build (Gradle, `cargo ndk`). CI already compiles the Rust side.
+- Missing `rename` support in some providers (SAF rename is optional) must surface
+  as a typed `StorageError`, not a panic.
+- SAF directory listing is slow (one `ContentResolver` query per directory). A
+  metadata cache is likely needed; keep it behind `SafStorage`, not in the trait.
+- Raw filesystem paths do not exist for SAF documents, so `Storage` paths on the
+  phone are document ids mapped from the user-visible relative path. Path-escape
+  protection (the `path_escape_is_rejected` case) must hold for that mapping too.
+- Not verified yet: that an `fd` obtained through a provider supports `pread` at
+  arbitrary offsets for every provider (some return pipes). The design needs a
+  fallback: reject ranged reads on non-seekable descriptors with
+  `InvalidArgument`, or buffer to a cache file.
+
+## Alternatives considered
+
+- **Kotlin foreground service with its own gRPC server.** Rejected: no server
+  transport is shipped in the app, and it duplicates the conflict logic.
+- **Pass file contents through JNI as byte arrays.** Rejected: extra copies and
+  allocation on large files; the descriptor approach avoids both.
+- **Skip SAF and use `MANAGE_EXTERNAL_STORAGE` with real paths.** Rejected: it
+  needs a broad permission Play policy restricts, and it bypasses the user's
+  choice of what to share. It remains a possible sideload-only mode and would let
+  the existing `StorageHost` run unchanged.
