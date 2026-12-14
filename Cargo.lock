@@ -1935,6 +1935,11 @@ dependencies = [
 [[package]]
 name = "nexus-android-browser"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jni",
+ "nexus-agent",
+]
 
 [[package]]
 name = "nexus-common"
