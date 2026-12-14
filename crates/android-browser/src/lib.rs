@@ -9,6 +9,9 @@
 //! Android's Storage Access Framework, exposed to a Kotlin class
 //! `com.vectorzero.nexus.documents.StorageBridge`. See ADR 0017.
 
+mod jni_io;
+pub use jni_io::JniSafIo;
+
 use std::ffi::{c_char, c_int, c_void};
 
 /// Returned by every export until the bridge is implemented.

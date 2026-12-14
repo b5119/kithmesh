@@ -6,3 +6,8 @@ edition = "2021"
 [lib]
 name = "nexus_android_browser"
 crate-type = ["cdylib"]
+
+[dependencies]
+nexus-agent = { path = "../agent" }
+jni = { version = "0.22", default-features = false }
+anyhow.workspace = true
