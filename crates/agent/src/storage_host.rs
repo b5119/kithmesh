@@ -17,7 +17,8 @@ use tonic::Request;
 
 use crate::host::FileServiceImpl;
 use crate::storage::{
-    DeleteResult, FileEntry, MkdirResult, Outcome, RenameResult, Storage, VectorClock, WriteResult,
+    DeleteResult, FileEntry, MkdirResult, Outcome, RenameResult, Storage, StorageError,
+    VectorClock, WriteResult,
 };
 
 /// Storage implementation backed by the native host agent's file service.
@@ -28,6 +29,18 @@ pub struct StorageHost {
 impl StorageHost {
     pub fn new(inner: FileServiceImpl) -> Self {
         StorageHost { inner }
+    }
+}
+
+/// Keeps the status codes callers care about (not found, escape attempts, bad
+/// arguments) as typed errors instead of flattening them.
+fn err(s: tonic::Status) -> anyhow::Error {
+    let m = s.message().to_string();
+    match s.code() {
+        tonic::Code::NotFound => StorageError::NotFound(m).into(),
+        tonic::Code::PermissionDenied => StorageError::PermissionDenied(m).into(),
+        tonic::Code::InvalidArgument => StorageError::InvalidArgument(m).into(),
+        _ => anyhow::anyhow!(m),
     }
 }
 
@@ -68,13 +81,13 @@ fn outcome<R>(
 impl Storage for StorageHost {
     async fn list_dir(&self, path: &str) -> Result<Vec<FileEntry>> {
         let req = Request::new(ListDirRequest { path: path.into() });
-        let resp = self.inner.list_dir(req).await?.into_inner();
+        let resp = self.inner.list_dir(req).await.map_err(err)?.into_inner();
         Ok(resp.entries.into_iter().map(entry).collect())
     }
 
     async fn stat(&self, path: &str) -> Result<Option<(FileEntry, VectorClock)>> {
         let req = Request::new(StatRequest { path: path.into() });
-        let resp = self.inner.stat(req).await?.into_inner();
+        let resp = self.inner.stat(req).await.map_err(err)?.into_inner();
         if !resp.found {
             return Ok(None);
         }
@@ -88,10 +101,10 @@ impl Storage for StorageHost {
             offset,
             length,
         });
-        let mut stream = self.inner.read_file(req).await?.into_inner();
+        let mut stream = self.inner.read_file(req).await.map_err(err)?.into_inner();
         let mut data = Vec::new();
         while let Some(chunk) = stream.next().await {
-            data.extend_from_slice(&chunk?.data);
+            data.extend_from_slice(&chunk.map_err(err)?.data);
         }
         Ok(data)
     }
@@ -109,7 +122,38 @@ impl Storage for StorageHost {
             clock: to_proto(clock),
             writer_device_id: writer_device_id.into(),
         });
-        let resp = self.inner.write_file(req).await?.into_inner();
+        let resp = self.inner.write_file(req).await.map_err(err)?.into_inner();
+        use write_file_response::Result as Wire;
+        let result = match Wire::try_from(resp.result)? {
+            Wire::Applied => WriteResult::Applied,
+            Wire::Stale => WriteResult::Stale,
+            Wire::Conflict => WriteResult::Conflict,
+        };
+        Ok(outcome(result, resp.clock, resp.conflict_path))
+    }
+
+    async fn write_file_stream<S>(
+        &self,
+        path: &str,
+        chunks: S,
+        clock: &VectorClock,
+        writer_device_id: &str,
+    ) -> Result<Outcome<WriteResult>>
+    where
+        S: tokio_stream::Stream<Item = Result<Vec<u8>>> + Send + Unpin,
+    {
+        let chunks = chunks.map(|c| c.map_err(|e| tonic::Status::internal(e.to_string())));
+        let resp = self
+            .inner
+            .write_stream(
+                path.into(),
+                to_proto(clock),
+                writer_device_id.into(),
+                chunks,
+            )
+            .await
+            .map_err(err)?
+            .into_inner();
         use write_file_response::Result as Wire;
         let result = match Wire::try_from(resp.result)? {
             Wire::Applied => WriteResult::Applied,
@@ -130,7 +174,7 @@ impl Storage for StorageHost {
             clock: to_proto(clock),
             writer_device_id: writer_device_id.into(),
         });
-        let resp = self.inner.mkdir_file(req).await?.into_inner();
+        let resp = self.inner.mkdir_file(req).await.map_err(err)?.into_inner();
         use mkdir_file_response::Result as Wire;
         let result = match Wire::try_from(resp.result)? {
             Wire::Applied => MkdirResult::Applied,
@@ -151,7 +195,7 @@ impl Storage for StorageHost {
             clock: to_proto(clock),
             writer_device_id: writer_device_id.into(),
         });
-        let resp = self.inner.delete_file(req).await?.into_inner();
+        let resp = self.inner.delete_file(req).await.map_err(err)?.into_inner();
         use delete_file_response::Result as Wire;
         let result = match Wire::try_from(resp.result)? {
             Wire::Deleted => DeleteResult::Deleted,
@@ -175,7 +219,7 @@ impl Storage for StorageHost {
             clock: to_proto(clock),
             writer_device_id: writer_device_id.into(),
         });
-        let resp = self.inner.rename_file(req).await?.into_inner();
+        let resp = self.inner.rename_file(req).await.map_err(err)?.into_inner();
         use rename_file_response::Result as Wire;
         let result = match Wire::try_from(resp.result)? {
             Wire::Renamed => RenameResult::Renamed,
@@ -255,6 +299,37 @@ mod tests {
         let deleted = s.delete_file("b", &clock("a", 3), "a").await.unwrap();
         assert_eq!(deleted.result, DeleteResult::Deleted);
         assert!(s.stat("b").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn streamed_write_matches_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = host(dir.path());
+        let parts: Vec<Result<Vec<u8>>> =
+            vec![Ok(b"hel".to_vec()), Ok(Vec::new()), Ok(b"lo".to_vec())];
+        let out = s
+            .write_file_stream("f", tokio_stream::iter(parts), &clock("a", 1), "a")
+            .await
+            .unwrap();
+        assert_eq!(out.result, WriteResult::Applied);
+        assert_eq!(s.read_file("f", 0, 10).await.unwrap(), b"hello");
+        let empty = s
+            .write_file_stream("e", tokio_stream::iter(Vec::new()), &clock("a", 1), "a")
+            .await
+            .unwrap();
+        assert_eq!(empty.result, WriteResult::Applied);
+        assert_eq!(s.stat("e").await.unwrap().unwrap().0.size_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn errors_keep_their_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = host(dir.path());
+        let missing = s.list_dir("nope").await.unwrap_err();
+        assert!(matches!(
+            missing.downcast_ref::<StorageError>(),
+            Some(StorageError::NotFound(_))
+        ));
     }
 
     #[tokio::test]

@@ -5,6 +5,9 @@ mod discovery;
 mod host;
 mod pair_link;
 mod pairing;
+mod storage;
+mod storage_host;
+mod storage_service;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

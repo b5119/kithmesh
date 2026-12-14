@@ -9,10 +9,12 @@
 //!     `FileServiceImpl`.
 //!   - An Android (Storage Access Framework) implementation is not written yet.
 
+use std::fmt;
 use std::future::Future;
 
 use anyhow::Result;
 pub use nexus_common::VectorClock;
+use tokio_stream::Stream;
 
 /// File operations a Nexus host offers. Paths are relative to the served root.
 ///
@@ -44,6 +46,19 @@ pub trait Storage: Send + Sync {
         clock: &VectorClock,
         writer_device_id: &str,
     ) -> impl Future<Output = Result<Outcome<WriteResult>>> + Send;
+
+    /// Replaces the contents of the file at `path` from a stream of chunks,
+    /// without holding the whole file in memory (ADR 0010). An empty stream
+    /// writes an empty file.
+    fn write_file_stream<S>(
+        &self,
+        path: &str,
+        chunks: S,
+        clock: &VectorClock,
+        writer_device_id: &str,
+    ) -> impl Future<Output = Result<Outcome<WriteResult>>> + Send
+    where
+        S: Stream<Item = Result<Vec<u8>>> + Send + Unpin;
 
     /// Creates a directory at `path`.
     fn mkdir_file(
@@ -119,3 +134,24 @@ pub enum RenameResult {
     Conflict,
     NotFound,
 }
+
+/// Failures a caller may want to tell apart. Implementations return these
+/// inside the `anyhow::Error`; anything else is treated as an internal error.
+#[derive(Debug)]
+pub enum StorageError {
+    NotFound(String),
+    PermissionDenied(String),
+    InvalidArgument(String),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageError::NotFound(m)
+            | StorageError::PermissionDenied(m)
+            | StorageError::InvalidArgument(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
