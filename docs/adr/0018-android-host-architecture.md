@@ -105,3 +105,14 @@ checking what the app ships.
   needs a broad permission Play policy restricts, and it bypasses the user's
   choice of what to share. It remains a possible sideload-only mode and would let
   the existing `StorageHost` run unchanged.
+
+## Update: step 0 done
+
+The split exists. `Backend` (`backend.rs`) is the low-level file interface,
+`LocalFs` (`local_fs.rs`) is the local-directory backend with the path
+confinement, and `Synced<B>` (`synced.rs`) holds the clock, tombstone and
+conflict rules for any backend and implements `Storage`. `FileServiceImpl` and
+`StorageHost` are gone; the gRPC server runs `StorageService<Synced<LocalFs>>`.
+All existing `host.rs` tests pass through that stack. One behaviour change:
+whole-file writes now stage to a temp file and rename into place, like streaming
+writes always did, instead of writing the destination in place.
