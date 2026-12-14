@@ -38,6 +38,14 @@ impl<S: Storage> StorageService<S> {
     }
 }
 
+/// Lets callers (tests, GC wiring) reach the storage behind the service.
+impl<S> std::ops::Deref for StorageService<S> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        &self.storage
+    }
+}
+
 fn status(e: anyhow::Error) -> Status {
     match e.downcast_ref::<StorageError>() {
         Some(StorageError::NotFound(m)) => Status::not_found(m.clone()),
@@ -288,15 +296,15 @@ fn write_resp(o: Outcome<WriteResult>) -> WriteFileResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::FileServiceImpl;
-    use crate::storage_host::StorageHost;
+    use crate::local_fs::LocalFs;
+    use crate::synced::Synced;
     use nexus_proto::fs::v1::file_service_client::FileServiceClient;
     use nexus_proto::fs::v1::file_service_server::FileServiceServer;
 
     async fn client(dir: &std::path::Path) -> FileServiceClient<tonic::transport::Channel> {
         let root = dir.join("root");
         std::fs::create_dir(&root).unwrap();
-        let svc = StorageService::new(StorageHost::new(FileServiceImpl::open(&root, dir).unwrap()));
+        let svc = StorageService::new(Synced::open(LocalFs::new(&root).unwrap(), dir).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(

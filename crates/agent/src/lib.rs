@@ -1,11 +1,13 @@
 pub mod approval;
+pub mod backend;
 pub mod beacon;
 pub mod config;
 pub mod custom_tls;
 pub mod discovery;
 pub mod host;
+pub mod local_fs;
 pub mod pair_link;
 pub mod pairing;
 pub mod storage;
-pub mod storage_host;
 pub mod storage_service;
+pub mod synced;

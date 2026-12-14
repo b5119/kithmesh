@@ -1,13 +1,15 @@
 mod approval;
+mod backend;
 mod beacon;
 mod config;
 mod discovery;
 mod host;
+mod local_fs;
 mod pair_link;
 mod pairing;
 mod storage;
-mod storage_host;
 mod storage_service;
+mod synced;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

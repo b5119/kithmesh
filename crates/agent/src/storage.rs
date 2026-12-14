@@ -5,8 +5,8 @@
 //! from a future Android host.
 //!
 //! Implementations:
-//!   - [`crate::storage_host::StorageHost`]: a local directory, backed by
-//!     `FileServiceImpl`.
+//!   - [`crate::synced::Synced`]: the conflict rules over any
+//!     [`crate::backend::Backend`], such as [`crate::local_fs::LocalFs`].
 //!   - An Android (Storage Access Framework) implementation is not written yet.
 
 use std::fmt;
