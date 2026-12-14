@@ -63,7 +63,9 @@ nor the app's package (`com.vectorzero.nexus`), and no Kotlin side existed.
 The `Storage` trait now exists (`crates/agent/src/storage.rs`), implemented for the
 local filesystem by `StorageHost`. `crates/android-browser` was re-added as a JNI
 skeleton whose exports all return "not implemented"; it is a workspace member so CI
-compiles it. The choice between a Kotlin service and a Rust bridge is still open.
+compiles it. The gRPC server is now generic over `Storage` (`StorageService<S>`), and `Storage`
+has a streaming write and typed errors (`StorageError`) so status codes survive.
+The choice between a Kotlin service and a Rust bridge is still open.
 
 ## Alternatives considered
 

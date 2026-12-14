@@ -156,6 +156,151 @@ impl FileServiceImpl {
         })
     }
 
+    /// Writes a file from a stream of data chunks (ADR 0010): chunks go to a
+    /// temp file, then the clock comparison and the final rename happen under
+    /// the write lock. Shared by the gRPC handler and `StorageHost`.
+    pub(crate) async fn write_stream<S>(
+        &self,
+        path: String,
+        clock: Option<nexus_proto::fs::v1::VectorClock>,
+        writer_device_id: String,
+        mut chunks: S,
+    ) -> Result<Response<WriteFileResponse>, Status>
+    where
+        S: tokio_stream::Stream<Item = Result<Vec<u8>, Status>> + Unpin + Send,
+    {
+        use tokio_stream::StreamExt;
+        let incoming = clock_from_proto(&clock);
+        let writer = if writer_device_id.is_empty() {
+            "unknown".to_string()
+        } else {
+            sanitize_device_id(&writer_device_id)
+        };
+        let key = Self::clock_key(&path);
+        if key.is_empty() {
+            return Err(Status::invalid_argument("cannot write the root path"));
+        }
+
+        // If the parent directory was tombstoned, recreate it before writing
+        // (ADR 0016 — write-into-deleted-directory).
+        self.ensure_parent_not_tombstoned(&path)?;
+
+        // Write chunks to a temp file. Using UUID for uniqueness so concurrent
+        // streams to the same path don't collide. TempFile's Drop ensures cleanup
+        // if the handler exits before committing (rename).
+        let dest = self.resolve_for_write(&path)?;
+        let parent = dest.parent().unwrap_or(&self.root);
+        let tmp_name = format!(".nexus-write-{}", uuid::Uuid::new_v4());
+        let mut tmp = TempFile::new(parent.join(&tmp_name));
+
+        {
+            let mut f = tokio::fs::File::create(tmp.path())
+                .await
+                .map_err(|e| Status::internal(format!("create temp file failed: {e}")))?;
+            while let Some(chunk) = chunks.next().await {
+                f.write_all(&chunk?)
+                    .await
+                    .map_err(|e| Status::internal(format!("write temp file failed: {e}")))?;
+            }
+            f.sync_all()
+                .await
+                .map_err(|e| Status::internal(format!("sync temp file failed: {e}")))?;
+        }
+
+        // Critical section: clock comparison + final rename (same logic as write_file).
+        let _guard = self.write_lock.lock().await;
+
+        // Check tombstone.
+        let tombstone = self.tombstones.get(&key);
+        if !tombstone.0.is_empty() {
+            if matches!(incoming.compare(&tombstone), ClockOrder::DominatedBy) {
+                tracing::warn!(%path, "ignoring stale streaming write to a deleted file");
+                return Ok(Response::new(WriteFileResponse {
+                    result: write_file_response::Result::Stale as i32,
+                    clock: Some(clock_to_proto(&tombstone)),
+                    conflict_path: String::new(),
+                }));
+            }
+            let is_conflict = matches!(incoming.compare(&tombstone), ClockOrder::Concurrent);
+            tokio::fs::rename(tmp.path(), &dest)
+                .await
+                .map_err(|e| Status::internal(format!("final rename failed: {e}")))?;
+            tmp.mark_committed();
+            let merged = tombstone.merge(&incoming);
+            self.tombstones
+                .remove(&key)
+                .map_err(|e| Status::internal(format!("clearing tombstone failed: {e}")))?;
+            self.clocks
+                .put(&key, merged.clone())
+                .map_err(|e| Status::internal(format!("persisting clock failed: {e}")))?;
+            if is_conflict {
+                tracing::warn!(%path, "streaming delete-vs-edit conflict — kept the edited file");
+            }
+            return Ok(Response::new(WriteFileResponse {
+                result: if is_conflict {
+                    write_file_response::Result::Conflict as i32
+                } else {
+                    write_file_response::Result::Applied as i32
+                },
+                clock: Some(clock_to_proto(&merged)),
+                conflict_path: String::new(),
+            }));
+        }
+
+        let stored = self.clocks.get(&key);
+
+        match incoming.compare(&stored) {
+            ClockOrder::Dominates | ClockOrder::Equal => {
+                tokio::fs::rename(tmp.path(), &dest)
+                    .await
+                    .map_err(|e| Status::internal(format!("final rename failed: {e}")))?;
+                tmp.mark_committed();
+                let merged = stored.merge(&incoming);
+                self.clocks
+                    .put(&key, merged.clone())
+                    .map_err(|e| Status::internal(format!("persisting clock failed: {e}")))?;
+                Ok(Response::new(WriteFileResponse {
+                    result: write_file_response::Result::Applied as i32,
+                    clock: Some(clock_to_proto(&merged)),
+                    conflict_path: String::new(),
+                }))
+            }
+            ClockOrder::DominatedBy => {
+                tracing::warn!(%path, "ignoring stale streaming write");
+                Ok(Response::new(WriteFileResponse {
+                    result: write_file_response::Result::Stale as i32,
+                    clock: Some(clock_to_proto(&stored)),
+                    conflict_path: String::new(),
+                }))
+            }
+            ClockOrder::Concurrent => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let conflict_rel = format!("{key}.conflict-{writer}-{ts}");
+                let conflict_dest = self.resolve_for_write(&conflict_rel)?;
+                tokio::fs::rename(tmp.path(), &conflict_dest)
+                    .await
+                    .map_err(|e| Status::internal(format!("rename conflict failed: {e}")))?;
+                tmp.mark_committed();
+                self.clocks
+                    .put(&conflict_rel, incoming.clone())
+                    .map_err(|e| Status::internal(format!("persisting clock failed: {e}")))?;
+                tracing::warn!(
+                    %path,
+                    conflict = %conflict_rel,
+                    "concurrent streaming edit detected — kept both versions"
+                );
+                Ok(Response::new(WriteFileResponse {
+                    result: write_file_response::Result::Conflict as i32,
+                    clock: Some(clock_to_proto(&stored)),
+                    conflict_path: conflict_rel,
+                }))
+            }
+        }
+    }
+
     /// Normalizes a client path to the relative key used in the clock store
     /// (leading slashes trimmed; "/" maps to "").
     fn clock_key(requested: &str) -> String {
@@ -492,6 +637,7 @@ impl FileService for FileServiceImpl {
         &self,
         request: Request<tonic::Streaming<WriteFileChunk>>,
     ) -> Result<Response<WriteFileResponse>, Status> {
+        use tokio_stream::StreamExt;
         let mut stream = request.into_inner();
 
         // First chunk must carry metadata.
@@ -499,143 +645,12 @@ impl FileService for FileServiceImpl {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("empty write stream"))?;
-        let path = if init.path.is_empty() {
+        if init.path.is_empty() {
             return Err(Status::invalid_argument("first chunk must set path"));
-        } else {
-            init.path
-        };
-        let incoming = clock_from_proto(&init.clock);
-        let writer = if init.writer_device_id.is_empty() {
-            "unknown".to_string()
-        } else {
-            sanitize_device_id(&init.writer_device_id)
-        };
-        let key = Self::clock_key(&path);
-        if key.is_empty() {
-            return Err(Status::invalid_argument("cannot write the root path"));
         }
-
-        // If the parent directory was tombstoned, recreate it before writing
-        // (ADR 0016 — write-into-deleted-directory).
-        self.ensure_parent_not_tombstoned(&path)?;
-
-        // Write chunks to a temp file. Using UUID for uniqueness so concurrent
-        // streams to the same path don't collide. TempFile's Drop ensures cleanup
-        // if the handler exits before committing (rename).
-        let dest = self.resolve_for_write(&path)?;
-        let parent = dest.parent().unwrap_or(&self.root);
-        let tmp_name = format!(".nexus-write-{}", uuid::Uuid::new_v4());
-        let mut tmp = TempFile::new(parent.join(&tmp_name));
-
-        {
-            let mut f = tokio::fs::File::create(tmp.path())
-                .await
-                .map_err(|e| Status::internal(format!("create temp file failed: {e}")))?;
-            f.write_all(&init.data)
-                .await
-                .map_err(|e| Status::internal(format!("write temp file failed: {e}")))?;
-            while let Some(chunk) = stream.message().await? {
-                f.write_all(&chunk.data)
-                    .await
-                    .map_err(|e| Status::internal(format!("write temp file failed: {e}")))?;
-            }
-            f.sync_all()
-                .await
-                .map_err(|e| Status::internal(format!("sync temp file failed: {e}")))?;
-        }
-
-        // Critical section: clock comparison + final rename (same logic as write_file).
-        let _guard = self.write_lock.lock().await;
-
-        // Check tombstone.
-        let tombstone = self.tombstones.get(&key);
-        if !tombstone.0.is_empty() {
-            if matches!(incoming.compare(&tombstone), ClockOrder::DominatedBy) {
-                tracing::warn!(%path, "ignoring stale streaming write to a deleted file");
-                return Ok(Response::new(WriteFileResponse {
-                    result: write_file_response::Result::Stale as i32,
-                    clock: Some(clock_to_proto(&tombstone)),
-                    conflict_path: String::new(),
-                }));
-            }
-            let is_conflict = matches!(incoming.compare(&tombstone), ClockOrder::Concurrent);
-            tokio::fs::rename(tmp.path(), &dest)
-                .await
-                .map_err(|e| Status::internal(format!("final rename failed: {e}")))?;
-            tmp.mark_committed();
-            let merged = tombstone.merge(&incoming);
-            self.tombstones
-                .remove(&key)
-                .map_err(|e| Status::internal(format!("clearing tombstone failed: {e}")))?;
-            self.clocks
-                .put(&key, merged.clone())
-                .map_err(|e| Status::internal(format!("persisting clock failed: {e}")))?;
-            if is_conflict {
-                tracing::warn!(%path, "streaming delete-vs-edit conflict — kept the edited file");
-            }
-            return Ok(Response::new(WriteFileResponse {
-                result: if is_conflict {
-                    write_file_response::Result::Conflict as i32
-                } else {
-                    write_file_response::Result::Applied as i32
-                },
-                clock: Some(clock_to_proto(&merged)),
-                conflict_path: String::new(),
-            }));
-        }
-
-        let stored = self.clocks.get(&key);
-
-        match incoming.compare(&stored) {
-            ClockOrder::Dominates | ClockOrder::Equal => {
-                tokio::fs::rename(tmp.path(), &dest)
-                    .await
-                    .map_err(|e| Status::internal(format!("final rename failed: {e}")))?;
-                tmp.mark_committed();
-                let merged = stored.merge(&incoming);
-                self.clocks
-                    .put(&key, merged.clone())
-                    .map_err(|e| Status::internal(format!("persisting clock failed: {e}")))?;
-                Ok(Response::new(WriteFileResponse {
-                    result: write_file_response::Result::Applied as i32,
-                    clock: Some(clock_to_proto(&merged)),
-                    conflict_path: String::new(),
-                }))
-            }
-            ClockOrder::DominatedBy => {
-                tracing::warn!(%path, "ignoring stale streaming write");
-                Ok(Response::new(WriteFileResponse {
-                    result: write_file_response::Result::Stale as i32,
-                    clock: Some(clock_to_proto(&stored)),
-                    conflict_path: String::new(),
-                }))
-            }
-            ClockOrder::Concurrent => {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let conflict_rel = format!("{key}.conflict-{writer}-{ts}");
-                let conflict_dest = self.resolve_for_write(&conflict_rel)?;
-                tokio::fs::rename(tmp.path(), &conflict_dest)
-                    .await
-                    .map_err(|e| Status::internal(format!("rename conflict failed: {e}")))?;
-                tmp.mark_committed();
-                self.clocks
-                    .put(&conflict_rel, incoming.clone())
-                    .map_err(|e| Status::internal(format!("persisting clock failed: {e}")))?;
-                tracing::warn!(
-                    %path,
-                    conflict = %conflict_rel,
-                    "concurrent streaming edit detected — kept both versions"
-                );
-                Ok(Response::new(WriteFileResponse {
-                    result: write_file_response::Result::Conflict as i32,
-                    clock: Some(clock_to_proto(&stored)),
-                    conflict_path: conflict_rel,
-                }))
-            }
-        }
+        let chunks = tokio_stream::once(Ok(init.data)).chain(stream.map(|r| r.map(|c| c.data)));
+        self.write_stream(init.path, init.clock, init.writer_device_id, chunks)
+            .await
     }
 
     async fn delete_file(
@@ -1237,12 +1252,16 @@ pub async fn run(
     ));
 
     let addr = format!("0.0.0.0:{port}").parse()?;
-    let service = FileServiceImpl {
-        root,
-        clocks,
-        tombstones,
-        write_lock,
-    };
+    // Served through the `Storage` trait (ADR 0017) so other backends can
+    // sit behind the same gRPC surface.
+    let service = crate::storage_service::StorageService::new(
+        crate::storage_host::StorageHost::new(FileServiceImpl {
+            root,
+            clocks,
+            tombstones,
+            write_lock,
+        }),
+    );
 
     // Load (or generate on first run) the self-signed TLS identity.
     let tls = crate::config::load_or_create_tls_identity(&device_id)?;

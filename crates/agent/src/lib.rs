@@ -8,3 +8,4 @@ pub mod pair_link;
 pub mod pairing;
 pub mod storage;
 pub mod storage_host;
+pub mod storage_service;

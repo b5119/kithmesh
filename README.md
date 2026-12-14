@@ -99,10 +99,10 @@ Feature B: "the Dell mounts the phone's storage" (Android as host, serving files
 **Progress: `Storage` trait and local-filesystem implementation done. Nothing runs on Android through SAF yet.**
 
 - **`crates/agent/src/storage.rs`**: the `Storage` trait (`list_dir`, `stat`, `read_file`, `write_file`, `mkdir_file`, `delete_file`, `rename_file`) using plain Rust types.
-- **`crates/agent/src/storage_host.rs`**: `StorageHost`, which implements it through the same `FileServiceImpl` handlers the gRPC server uses, with tests. The gRPC server does not yet go through the trait.
+- **`crates/agent/src/storage_host.rs`**: `StorageHost`, which implements it through the same `FileServiceImpl` handlers the gRPC server uses, with tests. The gRPC server now goes through the trait (`storage_service.rs`), so another backend can sit behind the same wire protocol.
 - **`crates/android-browser/`**: JNI bridge skeleton. It compiles, but every export returns "not implemented" and no Kotlin class calls it.
 
-**Remaining**: make the gRPC service generic over `Storage`, write the SAF-backed implementation and its JNI bridge (or a Kotlin foreground service, per ADR 0017), and verify end-to-end on a device.
+**Remaining**: write the SAF-backed implementation and its JNI bridge (or a Kotlin foreground service, per ADR 0017), and verify end-to-end on a device.
 
 **Done in the Phase 0 cleanup**
 
