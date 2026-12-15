@@ -51,6 +51,7 @@ fn status(e: anyhow::Error) -> Status {
         Some(StorageError::NotFound(m)) => Status::not_found(m.clone()),
         Some(StorageError::PermissionDenied(m)) => Status::permission_denied(m.clone()),
         Some(StorageError::InvalidArgument(m)) => Status::invalid_argument(m.clone()),
+        Some(StorageError::ParentIsFile(m)) => Status::failed_precondition(m.clone()),
         None => Status::internal(format!("{e:#}")),
     }
 }

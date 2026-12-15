@@ -39,7 +39,9 @@ Rationale: Without a clock entry, two devices creating the same directory indepe
 
 The rename follows the same pattern as file-level conflicts (ADR 0005): the incoming operation wins, the existing entry is preserved under a conflict suffix, and both clocks are kept.
 
-A separate case — when `write_file` or `write_file_stream` targets a path whose parent is a file (not a directory) — is not yet implemented. The current `resolve_for_write` would fail with a "parent not found" error in that case. This is tracked for a future milestone.
+A separate case is a `write_file`, `write_file_stream` or `mkdir_file` whose parent path is a file, not a directory.
+
+**Decision:** Refuse it with a typed error (`StorageError::ParentIsFile`, gRPC `FAILED_PRECONDITION`) and change nothing. The file in the way is not moved aside, because unlike the same-path cases above there is no concurrent version of the *same* path to preserve, and renaming a file that a user did not touch would be a surprise. The client can resolve it (rename or delete the file) and retry. Both backends behave this way (tests run against each).
 
 ### 3. Write-into-Deleted-Directory → Recreate
 

@@ -673,6 +673,55 @@ mod tests {
                 }
 
                 #[tokio::test]
+                async fn write_under_a_file_parent_is_a_defined_error() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    s.write_file("f", b"keep", &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+
+                    let is_parent_is_file = |e: &anyhow::Error| {
+                        matches!(
+                            e.downcast_ref::<StorageError>(),
+                            Some(StorageError::ParentIsFile(_))
+                        )
+                    };
+                    let whole = s
+                        .write_file("f/child", b"x", &clock("a", 2), "a")
+                        .await
+                        .unwrap_err();
+                    assert!(is_parent_is_file(&whole), "{whole:#}");
+                    let streamed = s
+                        .write_file_stream(
+                            "f/child",
+                            tokio_stream::iter(vec![Ok(b"x".to_vec())]),
+                            &clock("a", 2),
+                            "a",
+                        )
+                        .await
+                        .unwrap_err();
+                    assert!(is_parent_is_file(&streamed), "{streamed:#}");
+                    let made = s
+                        .mkdir_file("f/sub", &clock("a", 2), "a")
+                        .await
+                        .unwrap_err();
+                    assert!(is_parent_is_file(&made), "{made:#}");
+
+                    // Nothing changed: the file is intact and no clock or
+                    // leftover temp file was recorded for the child.
+                    assert_eq!(s.read_file("f", 0, 10).await.unwrap(), b"keep");
+                    assert!(s.stat("f/child").await.unwrap().is_none());
+                    let names: Vec<_> = s
+                        .list_dir("")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| e.name)
+                        .collect();
+                    assert_eq!(names, vec!["f".to_string()]);
+                }
+
+                #[tokio::test]
                 async fn path_escape_is_rejected() {
                     let dir = tempfile::tempdir().unwrap();
                     let s = host(dir.path());

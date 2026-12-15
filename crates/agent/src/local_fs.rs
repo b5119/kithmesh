@@ -92,6 +92,9 @@ impl LocalFs {
         if !parent_canon.starts_with(&self.root) {
             return Err(StorageError::PermissionDenied("path escapes served root".into()).into());
         }
+        if parent_canon.is_file() {
+            return Err(StorageError::ParentIsFile("parent path is a file".into()).into());
+        }
         let file_name = candidate
             .file_name()
             .ok_or_else(|| StorageError::InvalidArgument("path has no file name".into()))?;
@@ -205,9 +208,18 @@ impl Backend for LocalFs {
         {
             return Err(StorageError::InvalidArgument("unsupported path".into()).into());
         }
-        tokio::fs::create_dir_all(self.root.join(rel))
-            .await
-            .map_err(|e| io("recreating parent directory", e))
+        let target = self.root.join(rel);
+        tokio::fs::create_dir_all(&target).await.map_err(|e| {
+            // A file sitting where a directory is needed.
+            if target
+                .ancestors()
+                .any(|a| a.starts_with(&self.root) && a.is_file())
+            {
+                StorageError::ParentIsFile("parent path is a file".into()).into()
+            } else {
+                io("recreating parent directory", e)
+            }
+        })
     }
 
     async fn remove_file(&self, path: &str) -> Result<()> {
