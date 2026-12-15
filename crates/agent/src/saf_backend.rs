@@ -120,13 +120,15 @@ impl<I: SafIo> SafBackend<I> {
         }
     }
 
-    /// Fails with `NotFound` unless the parent of `path` is an existing directory.
+    /// Fails unless the parent of `path` is an existing directory: `NotFound` if
+    /// it is missing, `ParentIsFile` if a file is in the way.
     async fn require_parent(&self, path: &str) -> Result<()> {
         let parent = parent_of(path).to_string();
         let io = self.io.clone();
         match blocking(move || Ok(io.stat(&parent)?)).await? {
             Some(e) if e.is_dir => Ok(()),
-            _ => Err(StorageError::NotFound("parent directory not found".into()).into()),
+            Some(_) => Err(StorageError::ParentIsFile("parent path is a file".into()).into()),
+            None => Err(StorageError::NotFound("parent directory not found".into()).into()),
         }
     }
 }
@@ -307,7 +309,12 @@ pub(crate) mod fake {
                     let name = path.rsplit('/').next().unwrap_or("").to_string();
                     Ok(Some(entry(name, &m)))
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                // A path below a file is "not there", as a provider reports it.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(20) =>
+                {
+                    Ok(None)
+                }
                 Err(e) => Err(map(e)),
             }
         }
