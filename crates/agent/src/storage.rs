@@ -142,6 +142,9 @@ pub enum StorageError {
     NotFound(String),
     PermissionDenied(String),
     InvalidArgument(String),
+    /// A path component that must be a directory is a file, so nothing can be
+    /// created below it (ADR 0016). Nothing is changed.
+    ParentIsFile(String),
 }
 
 impl fmt::Display for StorageError {
@@ -149,7 +152,8 @@ impl fmt::Display for StorageError {
         match self {
             StorageError::NotFound(m)
             | StorageError::PermissionDenied(m)
-            | StorageError::InvalidArgument(m) => f.write_str(m),
+            | StorageError::InvalidArgument(m)
+            | StorageError::ParentIsFile(m) => f.write_str(m),
         }
     }
 }
