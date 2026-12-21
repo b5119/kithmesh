@@ -409,6 +409,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_below_a_file_parent_is_failed_precondition() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = client(dir.path()).await;
+        c.write_file(WriteFileRequest {
+            path: "f".into(),
+            data: b"keep".to_vec(),
+            clock: clock(1),
+            writer_device_id: "a".into(),
+        })
+        .await
+        .unwrap();
+
+        let err = c
+            .write_file(WriteFileRequest {
+                path: "f/child".into(),
+                data: vec![1],
+                clock: clock(1),
+                writer_device_id: "a".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        let err = c
+            .mkdir_file(MkdirFileRequest {
+                path: "f/sub".into(),
+                clock: clock(1),
+                writer_device_id: "a".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        assert_eq!(read(&mut c, "f", 0, 10).await.unwrap(), b"keep");
+    }
+
+    #[tokio::test]
     async fn conflicts_report_the_copy_path() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = client(dir.path()).await;

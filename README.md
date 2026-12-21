@@ -1,11 +1,17 @@
-# Nexus
+# Kithmesh
+
+> **Formerly Nexus.** The project is now called Kithmesh. Code, crate names,
+> the Android package (`com.vectorzero.nexus`), wire identifiers (`nexus.*.v1`)
+> and the ADRs still say "Nexus" on purpose: renaming them would break paired
+> devices and the installed app, and the ADRs are a historical record. The plan
+> for renaming the internals is in [#79](https://github.com/b5119/kithmesh/issues/79).
 
 Personal device mesh: unified file access and remote control across
 your own devices, built from scratch in Rust.
 
 This is **not** a generic "virtualize any device" tool — see
 [docs/adr/0001-android-fuse-limitation.md](docs/adr/0001-android-fuse-limitation.md)
-for why that idea doesn't hold up, and what Nexus does instead.
+for why that idea doesn't hold up, and what Kithmesh does instead.
 Architecture overview: [ARCHITECTURE.md](ARCHITECTURE.md). Decisions: [docs/adr/](docs/adr/).
 
 ## Status at a glance

@@ -111,6 +111,23 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| anyhow::anyhow!("blocking task failed: {e}"))?
 }
 
+/// Read up to `length` bytes starting at `offset`.
+///
+/// Seeks when the descriptor allows it. Some providers hand out pipes or
+/// sockets, which cannot seek, so then the bytes before `offset` are read and
+/// discarded instead. That costs a read of the whole prefix, but it is correct.
+fn read_range(mut file: std::fs::File, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
+    if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
+        let skipped = std::io::copy(&mut (&mut file).take(offset), &mut std::io::sink())?;
+        if skipped < offset {
+            return Ok(Vec::new());
+        }
+    }
+    let mut data = Vec::new();
+    file.take(length).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 impl<I: SafIo> SafBackend<I> {
     /// `cache_dir` holds staged writes; it must exist and be writable.
     pub fn new(io: I, cache_dir: &Path) -> Self {
@@ -152,14 +169,8 @@ impl<I: SafIo> Backend for SafBackend<I> {
         let path = normalize(path)?;
         let io = self.io.clone();
         blocking(move || {
-            let mut file = io.open_read(&path)?;
-            // Some providers hand out pipes, which cannot seek.
-            file.seek(SeekFrom::Start(offset)).map_err(|e| {
-                StorageError::InvalidArgument(format!("provider file is not seekable: {e}"))
-            })?;
-            let mut data = Vec::new();
-            file.take(length)
-                .read_to_end(&mut data)
+            let file = io.open_read(&path)?;
+            let data = read_range(file, offset, length)
                 .map_err(|e| anyhow::anyhow!("read failed: {e}"))?;
             Ok(data)
         })
@@ -343,5 +354,48 @@ pub(crate) mod fake {
         fn rename(&self, old: &str, new: &str) -> Result<(), SafError> {
             std::fs::rename(self.at(old), self.at(new)).map_err(map)
         }
+    }
+}
+
+#[cfg(test)]
+mod read_range_tests {
+    use super::read_range;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    /// A descriptor that cannot seek, like a pipe handed out by a provider.
+    fn unseekable(data: &[u8]) -> File {
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        tx.write_all(data).unwrap();
+        drop(tx);
+        File::from(std::os::fd::OwnedFd::from(rx))
+    }
+
+    #[test]
+    fn unseekable_descriptor_reads_from_the_start() {
+        let out = read_range(unseekable(b"0123456789"), 0, 4).unwrap();
+        assert_eq!(out, b"0123");
+    }
+
+    #[test]
+    fn unseekable_descriptor_skips_to_the_offset() {
+        let out = read_range(unseekable(b"0123456789"), 3, 4).unwrap();
+        assert_eq!(out, b"3456");
+    }
+
+    #[test]
+    fn unseekable_descriptor_offset_past_the_end_is_empty() {
+        let out = read_range(unseekable(b"0123"), 50, 4).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn seekable_file_still_seeks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let out = read_range(File::open(&path).unwrap(), 6, 100).unwrap();
+        assert_eq!(out, b"6789");
     }
 }
