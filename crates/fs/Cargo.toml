@@ -22,7 +22,7 @@ uuid.workspace = true
 rcgen = { version = "0.13", features = ["x509-parser"] }
 # Bounded inode<->path table (LRU eviction) so a long-running mount over a
 # large remote tree can't leak memory indefinitely.
-lru = "0.18"
+lru = "0.19"
 tokio-stream = "0.1"
 mdns-sd.workspace = true
 # Crypto provider installation at startup (rustls 0.23 requires explicit selection).
