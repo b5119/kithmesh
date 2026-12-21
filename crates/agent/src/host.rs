@@ -261,6 +261,42 @@ async fn gc_loop(
     }
 }
 
+/// The per-request auth check for the file service.
+///
+/// A client certificate that the TLS layer accepted must also belong to a
+/// paired device, otherwise the request is refused. With no certificate the
+/// shared token is required. Used by `run()` and by the mTLS integration test,
+/// so the test exercises the real rule.
+fn auth_interceptor(
+    peers: Arc<crate::pairing::PeersStore>,
+    expected: impl AsRef<str>,
+) -> impl Fn(Request<()>) -> Result<Request<()>, Status> + Clone + Send + Sync + 'static {
+    let expected = expected.as_ref().to_string();
+    move |req: Request<()>| {
+        // Path A: mTLS. The client presented a certificate that
+        // WebPkiClientVerifier checked against the peer trust store.
+        if let Some(certs) = req
+            .extensions()
+            .get::<TlsConnectInfo<TcpConnectInfo>>()
+            .and_then(|tls| tls.peer_certs())
+        {
+            if let Some(cert_der) = certs.first() {
+                let device_id = extract_device_id_from_cert(cert_der);
+                match device_id {
+                    Some(ref did) if peers.verify_cert_der(did, cert_der) => return Ok(req),
+                    _ => return Err(Status::unauthenticated("client certificate not trusted")),
+                }
+            }
+        }
+
+        // Path B: token fallback (no client cert presented).
+        match req.metadata().get(AUTH_HEADER) {
+            Some(t) if token_matches(t.as_bytes(), expected.as_bytes()) => Ok(req),
+            _ => Err(Status::unauthenticated("missing or invalid auth token")),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     serve_dir: String,
@@ -406,33 +442,7 @@ pub async fn run(
         tracing::info!("no paired devices yet — mTLS disabled, token auth only");
     }
 
-    let expected = auth_token;
-    let interceptor = {
-        let peers = peers_store.clone();
-        move |req: Request<()>| -> Result<Request<()>, Status> {
-            // Path A — mTLS: client presented a certificate verified by
-            // WebPkiClientVerifier against the peer trust store.
-            if let Some(certs) = req
-                .extensions()
-                .get::<TlsConnectInfo<TcpConnectInfo>>()
-                .and_then(|tls| tls.peer_certs())
-            {
-                if let Some(cert_der) = certs.first() {
-                    let device_id = extract_device_id_from_cert(cert_der);
-                    match device_id {
-                        Some(ref did) if peers.verify_cert_der(did, cert_der) => return Ok(req),
-                        _ => return Err(Status::unauthenticated("client certificate not trusted")),
-                    }
-                }
-            }
-
-            // Path B — token fallback (no client cert presented).
-            match req.metadata().get(AUTH_HEADER) {
-                Some(t) if token_matches(t.as_bytes(), expected.as_bytes()) => Ok(req),
-                _ => Err(Status::unauthenticated("missing or invalid auth token")),
-            }
-        }
-    };
+    let interceptor = auth_interceptor(peers_store.clone(), auth_token);
 
     tracing::info!(cert = %tls.cert_path.display(), "TLS enabled (self-signed); clients must trust this cert");
     tracing::info!(%addr, "FileService listening (TLS + mTLS cert auth + token fallback)");
@@ -1353,36 +1363,8 @@ mod tests {
 
         let auth_token = "test-token-12345";
 
-        // Interceptor — identical to the production closure in run().
-        let interceptor = {
-            let peers = peers.clone();
-            let expected = auth_token.to_string();
-            move |req: Request<()>| -> Result<Request<()>, Status> {
-                if let Some(certs) = req
-                    .extensions()
-                    .get::<TlsConnectInfo<TcpConnectInfo>>()
-                    .and_then(|tls| tls.peer_certs())
-                {
-                    if let Some(cert_der) = certs.first() {
-                        let device_id = extract_device_id_from_cert(cert_der);
-                        match device_id {
-                            Some(ref did) if peers.verify_cert_der(did, cert_der) => {
-                                return Ok(req)
-                            }
-                            _ => {
-                                return Err(Status::unauthenticated(
-                                    "client certificate not trusted",
-                                ))
-                            }
-                        }
-                    }
-                }
-                match req.metadata().get(AUTH_HEADER) {
-                    Some(t) if token_matches(t.as_bytes(), expected.as_bytes()) => Ok(req),
-                    _ => Err(Status::unauthenticated("missing or invalid auth token")),
-                }
-            }
-        };
+        // The production interceptor itself, not a copy.
+        let interceptor = auth_interceptor(peers.clone(), auth_token);
 
         // Bind a TCP listener before spawning the server so the port is
         // reserved atomically — eliminates the TOCTOU race between probing
