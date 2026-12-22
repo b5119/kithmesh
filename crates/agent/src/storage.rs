@@ -116,7 +116,6 @@ pub enum WriteResult {
 pub enum MkdirResult {
     Applied,
     Stale,
-    Conflict,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

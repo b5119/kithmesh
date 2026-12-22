@@ -326,26 +326,15 @@ impl<B: Backend> Storage for Synced<B> {
                         Ok(done(MkdirResult::Stale, stored, None))
                     }
                     ClockOrder::Concurrent => {
-                        let conflict_rel = conflict_name(&key, &writer);
-                        self.backend.rename(path, &conflict_rel).await?;
-                        // Move the directory's own entry and everything under
-                        // it to the conflict path (prefix range scan).
-                        self.clocks.rekey_subtree(&key, &conflict_rel).ok();
-                        self.tombstones.rekey_subtree(&key, &conflict_rel).ok();
-                        // Recreate the directory at the original path
-                        // (incoming wins).
-                        self.backend.create_dir(path).await?;
-                        persist(self.clocks.put(&key, incoming), "persisting clock")?;
-                        tracing::warn!(
-                            %path,
-                            conflict = %conflict_rel,
-                            "concurrent mkdir detected — existing directory renamed"
-                        );
-                        Ok(done(
-                            MkdirResult::Conflict,
-                            self.clocks.get(&key),
-                            Some(conflict_rel),
-                        ))
+                        // Both devices created the same directory. A directory
+                        // has no content of its own, so there is nothing to
+                        // keep apart: merge the two creations and leave the
+                        // contents where they are. (Moving it aside would split
+                        // trees that were built concurrently below it, ADR 0016.)
+                        let merged = stored.merge(&incoming);
+                        persist(self.clocks.put(&key, merged), "persisting clock")?;
+                        tracing::info!(%path, "concurrent mkdir merged into one directory");
+                        Ok(done(MkdirResult::Applied, self.clocks.get(&key), None))
                     }
                 }
             }
@@ -460,6 +449,11 @@ impl<B: Backend> Storage for Synced<B> {
         }
         let incoming = clock;
 
+        // A directory cannot be moved into itself.
+        if new_key.starts_with(&format!("{old_key}/")) {
+            return Err(invalid("cannot move a directory into itself"));
+        }
+
         let _guard = self.write_lock.lock().await;
 
         // old_path was deleted.
@@ -505,13 +499,16 @@ impl<B: Backend> Storage for Synced<B> {
 
         let old_stored = self.clocks.get(&old_key);
 
-        if self.backend.stat(old_path).await?.is_none() {
-            return Ok(Outcome {
-                result: RenameResult::NotFound,
-                clock: old_stored,
-                conflict_path: None,
-            });
-        }
+        let old_entry = match self.backend.stat(old_path).await? {
+            Some(e) => e,
+            None => {
+                return Ok(Outcome {
+                    result: RenameResult::NotFound,
+                    clock: old_stored,
+                    conflict_path: None,
+                });
+            }
+        };
 
         match incoming.compare(&old_stored) {
             // A concurrent rename-vs-edit has open semantics (issue #26, ADR
@@ -520,6 +517,20 @@ impl<B: Backend> Storage for Synced<B> {
             order @ (ClockOrder::Dominates | ClockOrder::Equal | ClockOrder::Concurrent) => {
                 self.backend.rename(old_path, new_path).await?;
                 let merged = old_stored.merge(incoming);
+                if old_entry.is_dir {
+                    // The files below the directory moved with it, so their
+                    // clocks and tombstones must follow. Left behind, a later
+                    // write to a moved file would look like a first write and
+                    // silently overwrite a concurrent edit.
+                    persist(
+                        self.clocks.rekey_subtree(&old_key, &new_key),
+                        "moving clocks with the directory",
+                    )?;
+                    persist(
+                        self.tombstones.rekey_subtree(&old_key, &new_key),
+                        "moving tombstones with the directory",
+                    )?;
+                }
                 persist(self.clocks.remove(&old_key), "removing old clock")?;
                 let _ = self.tombstones.remove(&new_key);
                 persist(
@@ -659,6 +670,123 @@ mod tests {
                         .unwrap();
                     assert_eq!(empty.result, WriteResult::Applied);
                     assert_eq!(s.stat("e").await.unwrap().unwrap().0.size_bytes, 0);
+                }
+
+                #[tokio::test]
+                async fn renamed_directory_keeps_the_clocks_of_its_files() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    s.mkdir_file("d", &clock("a", 1), "a").await.unwrap();
+                    s.write_file("d/f", b"mine", &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+
+                    let moved = s.rename_file("d", "e", &clock("a", 2), "a").await.unwrap();
+                    assert_eq!(moved.result, RenameResult::Renamed);
+                    assert!(s.stat("d").await.unwrap().is_none());
+                    // The file's clock moved with it.
+                    let (_, stored) = s.stat("e/f").await.unwrap().unwrap();
+                    assert_eq!(stored.0, clock("a", 1).0);
+
+                    // So a concurrent edit by another device is a conflict.
+                    // With the clock left behind it would look like a first
+                    // write and replace "mine" without a trace.
+                    let theirs = s
+                        .write_file("e/f", b"theirs", &clock("b", 1), "b")
+                        .await
+                        .unwrap();
+                    assert_eq!(theirs.result, WriteResult::Conflict);
+                    let copy = theirs.conflict_path.unwrap();
+                    assert_eq!(s.read_file("e/f", 0, 100).await.unwrap(), b"mine");
+                    assert_eq!(s.read_file(&copy, 0, 100).await.unwrap(), b"theirs");
+                }
+
+                #[tokio::test]
+                async fn renamed_directory_keeps_nested_tombstones() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    s.mkdir_file("d", &clock("a", 1), "a").await.unwrap();
+                    s.write_file("d/f", b"x", &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+                    s.delete_file("d/f", &clock("a", 2), "a").await.unwrap();
+                    s.rename_file("d", "e", &clock("a", 3), "a").await.unwrap();
+
+                    // A device that never saw the delete writes the old
+                    // version back. The tombstone moved with the directory, so
+                    // it is recognised as stale instead of resurrecting.
+                    let late = s
+                        .write_file("e/f", b"old", &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+                    assert_eq!(late.result, WriteResult::Stale);
+                }
+
+                #[tokio::test]
+                async fn a_directory_cannot_move_into_itself() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    s.mkdir_file("d", &clock("a", 1), "a").await.unwrap();
+                    s.write_file("d/f", b"x", &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+                    let err = s
+                        .rename_file("d", "d/inner", &clock("a", 2), "a")
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(
+                        err.downcast_ref::<StorageError>(),
+                        Some(StorageError::InvalidArgument(_))
+                    ));
+                    assert_eq!(s.read_file("d/f", 0, 10).await.unwrap(), b"x");
+                    assert!(s.stat("d/inner").await.unwrap().is_none());
+                }
+
+                #[tokio::test]
+                async fn concurrent_trees_below_one_parent_merge() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    // Device a builds a/b/c/d and puts a file in it.
+                    for (i, p) in ["a", "a/b", "a/b/c", "a/b/c/d"].iter().enumerate() {
+                        let r = s
+                            .mkdir_file(p, &clock("a", i as u64 + 1), "a")
+                            .await
+                            .unwrap();
+                        assert_eq!(r.result, MkdirResult::Applied);
+                    }
+                    s.write_file("a/b/c/d/x", b"from a", &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+
+                    // Device b, without seeing that, builds a/b/c/e. Every
+                    // shared ancestor is a concurrent mkdir.
+                    for (i, p) in ["a", "a/b", "a/b/c", "a/b/c/e"].iter().enumerate() {
+                        let r = s
+                            .mkdir_file(p, &clock("b", i as u64 + 1), "b")
+                            .await
+                            .unwrap();
+                        assert_eq!(r.result, MkdirResult::Applied, "{p}");
+                        assert!(r.conflict_path.is_none(), "{p} was moved aside");
+                    }
+                    s.write_file("a/b/c/e/y", b"from b", &clock("b", 1), "b")
+                        .await
+                        .unwrap();
+
+                    // One tree holding both branches, nothing renamed or lost.
+                    let names: Vec<String> = s
+                        .list_dir("a/b/c")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| e.name)
+                        .collect();
+                    assert!(names.contains(&"d".to_string()) && names.contains(&"e".to_string()));
+                    assert_eq!(names.len(), 2, "{names:?}");
+                    assert_eq!(s.read_file("a/b/c/d/x", 0, 10).await.unwrap(), b"from a");
+                    assert_eq!(s.read_file("a/b/c/e/y", 0, 10).await.unwrap(), b"from b");
+                    // The directory's clock now records both creators.
+                    let (_, merged) = s.stat("a/b/c").await.unwrap().unwrap();
+                    assert!(merged.0.contains_key("a") && merged.0.contains_key("b"));
                 }
 
                 #[tokio::test]

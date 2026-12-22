@@ -1496,44 +1496,37 @@ mod tests {
     // ── ADR 0016: Directory conflict detection ────────────────────────────
 
     #[tokio::test]
-    async fn t6_concurrent_mkdir_conflict() {
+    async fn t6_concurrent_mkdir_merges() {
         let dir = tempfile::tempdir().unwrap();
         let s = svc(dir.path());
 
         // Create the parent dir first.
         std::fs::create_dir(dir.path().join("shared")).unwrap();
 
-        // Dev A creates a directory.
+        // Dev A creates a directory and puts a file in it.
         let r1 = s
             .mkdir_file(mkdir_req("shared/foo", &[("dev-a", 1)], "dev-a"))
             .await
             .unwrap()
             .into_inner();
         assert_eq!(r1.result, mkdir_file_response::Result::Applied as i32);
-        assert!(dir.path().join("shared/foo").is_dir());
+        std::fs::write(dir.path().join("shared/foo/a.txt"), b"a").unwrap();
 
-        // Dev B concurrently creates the same path — conflict.
+        // Dev B concurrently creates the same path. A directory has no
+        // content of its own, so the two creations merge (ADR 0016) and the
+        // existing contents stay in place.
         let r2 = s
             .mkdir_file(mkdir_req("shared/foo", &[("dev-b", 1)], "dev-b"))
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(r2.result, mkdir_file_response::Result::Conflict as i32);
-        assert!(!r2.conflict_path.is_empty(), "conflict_path must be set");
-        assert!(
-            r2.conflict_path.contains(".conflict-dev-b-"),
-            "unexpected conflict name: {}",
-            r2.conflict_path
-        );
-
-        // The original path still exists (dev-b's version won), and conflict
-        // copy preserves dev-a's version.
-        assert!(dir.path().join("shared/foo").is_dir());
-        assert!(
-            dir.path().join(&r2.conflict_path).is_dir(),
-            "conflict copy must exist: {}",
-            r2.conflict_path
-        );
+        assert_eq!(r2.result, mkdir_file_response::Result::Applied as i32);
+        assert!(r2.conflict_path.is_empty(), "nothing is moved aside");
+        assert!(dir.path().join("shared/foo/a.txt").is_file());
+        let entries = std::fs::read_dir(dir.path().join("shared"))
+            .unwrap()
+            .count();
+        assert_eq!(entries, 1, "no .conflict copy may appear");
     }
 
     #[tokio::test]

@@ -270,7 +270,6 @@ impl<S: Storage + 'static> FileService for StorageService<S> {
         let result = match o.result {
             MkdirResult::Applied => Wire::Applied,
             MkdirResult::Stale => Wire::Stale,
-            MkdirResult::Conflict => Wire::Conflict,
         };
         Ok(Response::new(MkdirFileResponse {
             result: result as i32,
