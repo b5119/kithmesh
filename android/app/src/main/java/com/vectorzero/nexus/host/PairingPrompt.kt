@@ -41,7 +41,7 @@ class PairingPrompt(private val context: Context) : HostApprover {
 
     private fun notification(id: Int, deviceName: String, code: String) =
         NotificationCompat.Builder(context, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("Pair with $deviceName?")
             .setContentText("Code $code. Only pair if you started this on $deviceName.")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
