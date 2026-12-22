@@ -81,6 +81,29 @@ protobuf {
     }
 }
 
+// The Rust library (crates/android-browser) is built with cargo-ndk and packaged as a
+// jniLib. It only runs when the APK or its test APK is assembled, so the plain unit
+// tests do not need a Rust toolchain. Skip it with -PskipNative for a UI-only build.
+val rustJniLibs = layout.buildDirectory.dir("rustJniLibs")
+val buildRust by tasks.registering(Exec::class) {
+    val repo = rootDir.parentFile
+    workingDir = repo
+    environment("ANDROID_NDK_HOME", System.getenv("ANDROID_NDK_HOME")
+        ?: File(System.getenv("ANDROID_HOME") ?: "${System.getProperty("user.home")}/Android/Sdk", "ndk")
+            .listFiles()?.filter { File(it, "source.properties").isFile }?.maxByOrNull { it.name }?.absolutePath ?: "")
+    commandLine(
+        "cargo", "ndk", "-t", "arm64-v8a", "-o", rustJniLibs.get().asFile.absolutePath,
+        "build", "--release", "-p", "nexus-android-browser",
+    )
+    inputs.files(fileTree(File(repo, "crates")) { exclude("**/target/**") })
+    inputs.file(File(repo, "Cargo.lock"))
+    outputs.dir(rustJniLibs)
+    onlyIf { !project.hasProperty("skipNative") }
+}
+android.sourceSets["main"].jniLibs.srcDir(rustJniLibs)
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }
+    .configureEach { dependsOn(buildRust) }
+
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")

@@ -10,7 +10,9 @@
 //! `com.vectorzero.nexus.documents.StorageBridge`. See ADR 0017.
 
 mod jni_io;
+mod native_host;
 pub use jni_io::JniSafIo;
+pub use native_host::self_test;
 
 use std::ffi::{c_char, c_int, c_void};
 
