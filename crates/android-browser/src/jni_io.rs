@@ -88,15 +88,14 @@ impl JniSafIo {
         let rest: Vec<String> = reply.collect();
         match status.as_str() {
             "ok" => Ok(rest),
-            "notfound" => Err(SafError::NotFound(
-                rest.first().cloned().unwrap_or_default(),
-            )),
-            "denied" => Err(SafError::PermissionDenied(
-                rest.first().cloned().unwrap_or_default(),
-            )),
-            "unsupported" => Err(SafError::Unsupported(
-                rest.first().cloned().unwrap_or_default(),
-            )),
+            // Kotlin sends these as a bare status, so the message is made here.
+            "notfound" => Err(SafError::NotFound(format!("{name}: not found"))),
+            "denied" => Err(SafError::PermissionDenied(format!(
+                "{name}: permission denied (the folder grant may have been revoked)"
+            ))),
+            "unsupported" => Err(SafError::Unsupported(format!(
+                "{name}: not supported by this storage provider"
+            ))),
             _ => Err(SafError::Io(format!(
                 "{name}: {status} {}",
                 rest.first().cloned().unwrap_or_default()

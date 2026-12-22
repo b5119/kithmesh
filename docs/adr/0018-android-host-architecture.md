@@ -152,3 +152,25 @@ Still not tested: the JNI hop itself (Rust calling this class), and a real
 third-party provider (Drive, a USB drive, an SD card), where `move`, `rename` and
 descriptor seekability vary. Next: build the native library into the APK and run
 the Rust side against this bridge on the device.
+
+## Update: step 2, the JNI hop works on a device
+
+The Rust library is now cross-compiled (`cargo ndk`, arm64) and packaged into
+the APK by Gradle (`buildRust` in `app/build.gradle.kts`, which needs cargo-ndk,
+an NDK and `protoc`). `NativeHost.selfTest` runs `Synced<SafBackend<JniSafIo>>`
+against the Kotlin `SafIoBridge` and a real `DocumentsProvider`.
+
+On a physical tablet (Android 14, arm64) the 17 checks pass: mkdir, a 200 kB
+write and ranged read, list and stat, concurrent-write conflict with its copy,
+rename, concurrent mkdir merge, directory rename carrying child clocks,
+write-below-a-file refused, path escape refused, delete. So the JNI signatures,
+descriptor handoff (`detachFd` into a Rust `File`) and status mapping are
+verified end to end, not only compile-checked.
+
+Found by the lost-grant test: the Kotlin side sends `denied`, `notfound` and
+`unsupported` as bare statuses, and the Rust side turned them into empty error
+messages. The Rust side now names the operation and the likely cause.
+
+Still not done: the Android entry point that starts the gRPC server, TLS,
+pairing and discovery on the phone; the foreground service and folder picker;
+and a real third-party provider (the test provider is directory-backed).

@@ -11,3 +11,4 @@ crate-type = ["cdylib"]
 nexus-agent = { path = "../agent" }
 jni = { version = "0.22", default-features = false }
 anyhow.workspace = true
+tokio.workspace = true
