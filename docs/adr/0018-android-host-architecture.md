@@ -126,3 +126,29 @@ local backend and `SafBackend` over a directory-backed fake, and all pass, so th
 two resolve conflicts identically. SAF has no atomic replace, so a commit copies
 the staged data into the document and a crash mid-copy can leave a partial file.
 The JNI export of `SafIo` and the Kotlin implementation are the next steps.
+
+## Update: step 2, Kotlin bridge written and tested on a device
+
+`SafIoBridge` (Kotlin, `android/.../host/`) implements the contract in
+`crates/android-browser/src/jni_io.rs`. It is split in two: `SafIoBridge` walks
+paths and maps results to the status arrays over a small id-based `DocTree`
+interface, and `AndroidDocTree` implements that over `DocumentsContract`.
+
+Tested at two levels:
+
+- 19 JVM unit tests over an in-memory `DocTree`: path walking, every status,
+  rename across directories, replace-on-rename, and the exact method names and
+  signatures that Rust looks up (renaming one breaks the native side without a
+  compile error).
+- 7 instrumented tests on a physical tablet, against a real `DocumentsProvider`
+  (a directory-backed one in the debug build) through the actual framework,
+  including writing and reading back through the detached descriptors.
+
+Found while writing the instrumented tests: tests run in the app's own process,
+so the test provider has to be in the debug build of the app, not the test APK
+(a different uid is refused as `denied`).
+
+Still not tested: the JNI hop itself (Rust calling this class), and a real
+third-party provider (Drive, a USB drive, an SD card), where `move`, `rename` and
+descriptor seekability vary. Next: build the native library into the APK and run
+the Rust side against this bridge on the device.
