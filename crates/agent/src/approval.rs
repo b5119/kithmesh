@@ -224,21 +224,24 @@ impl nexus_proto::pair::v1::pair_service_server::PairService for ApprovalServer 
     }
 }
 
-/// Runs the approval listener until the process exits.
-pub async fn run_approval_listener(
+/// Runs the approval listener until the process exits. `approver` is how the
+/// person at this device is asked: a `zenity` dialog on a desktop, a
+/// notification on a phone.
+pub async fn run_approval_listener_with(
     port: u16,
     store: Arc<PeersStore>,
     host_device_id: DeviceId,
     cert_pem: String,
     key_pem: String,
     auth_token: String,
+    approver: Arc<dyn Approver>,
 ) -> Result<()> {
     let server = ApprovalServer::new(
         store,
         host_device_id,
         cert_pem.clone(),
         auth_token,
-        Arc::new(ZenityApprover),
+        approver,
     )?;
     let identity = tonic::transport::Identity::from_pem(&cert_pem, &key_pem);
     let addr = format!("0.0.0.0:{port}").parse()?;

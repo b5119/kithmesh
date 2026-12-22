@@ -164,3 +164,283 @@ fn run(
     // The blocking pool threads call back into Java; the JVM attaches them on demand.
     rt.block_on(self_test(io, Path::new(&cache), Path::new(&state)))
 }
+
+// ── the host itself ────────────────────────────────────────────────────────
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use jni::objects::JObject as JObj;
+use jni::refs::Global;
+use jni::{jni_sig, jni_str, JValue, JavaVM};
+use nexus_agent::approval::Approver;
+use nexus_agent::host::{serve_storage, ServeOptions};
+use nexus_agent::storage_service::StorageService;
+use nexus_common::{ClockStore, TombstoneStore};
+
+/// Asks the user through a Kotlin object with `boolean approve(String name, String code)`.
+/// The call blocks until the person answers or the Kotlin side times out.
+struct JniApprover(Arc<ApproverInner>);
+
+struct ApproverInner {
+    vm: JavaVM,
+    obj: Global<JObj<'static>>,
+}
+
+impl JniApprover {
+    fn new(env: &jni::Env, obj: &JObj) -> Result<Self> {
+        Ok(Self(Arc::new(ApproverInner {
+            vm: env.get_java_vm().map_err(|e| anyhow::anyhow!("jni: {e}"))?,
+            obj: env
+                .new_global_ref(obj)
+                .map_err(|e| anyhow::anyhow!("jni: {e}"))?,
+        })))
+    }
+}
+
+impl ApproverInner {
+    fn ask(&self, name: &str, code: &str) -> bool {
+        let r = self
+            .vm
+            .attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
+                let n = env.new_string(name)?;
+                let c = env.new_string(code)?;
+                let out = env.call_method(
+                    &self.obj,
+                    jni_str!("approve"),
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+                    &[JValue::Object(&n), JValue::Object(&c)],
+                );
+                if out.is_err() {
+                    // A Kotlin exception must not stay pending on this thread.
+                    env.exception_clear();
+                }
+                out?.z()
+            });
+        // Anything but an explicit yes is a no.
+        r.unwrap_or(false)
+    }
+}
+
+#[tonic::async_trait]
+impl Approver for JniApprover {
+    async fn approve(&self, device_name: &str, code: &str) -> bool {
+        let inner = self.0.clone();
+        let (n, c) = (device_name.to_string(), code.to_string());
+        tokio::task::spawn_blocking(move || inner.ask(&n, &c))
+            .await
+            .unwrap_or(false)
+    }
+}
+
+struct Running {
+    stop: tokio::sync::oneshot::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+static HOST: Mutex<Option<Running>> = Mutex::new(None);
+
+/// Why the host thread last ended with an error, for `NativeHost.lastError()`.
+/// A server that fails after the startup window has nobody to return to.
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+/// The agent logs through `tracing`, which goes nowhere on Android unless
+/// something listens. Append it to `host.log` in the config dir, once per process.
+fn init_logging(config_dir: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::fs::create_dir_all(config_dir);
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(config_dir.join("host.log"))
+        {
+            let _ = tracing_subscriber::fmt()
+                .with_writer(Mutex::new(file))
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .try_init();
+        }
+    });
+}
+
+fn record_error(msg: &str) {
+    *LAST_ERROR.lock().unwrap() = msg.to_string();
+}
+
+/// What `start` hands back to Kotlin.
+pub struct Started {
+    pub device_id: String,
+    pub token: String,
+}
+
+/// Starts the host on its own thread and returns once it has had a moment to
+/// fail (port taken, bad state dir), so those errors reach the caller.
+pub fn start_host(
+    io: JniSafIo,
+    approver: Arc<dyn Approver>,
+    config_dir: &Path,
+    cache_dir: &Path,
+    display_name: &str,
+    port: u16,
+) -> Result<Started> {
+    let mut slot = HOST.lock().unwrap();
+    ensure!(slot.is_none(), "the host is already running");
+    record_error("");
+    init_logging(config_dir);
+
+    // Where identity, TLS material, peers and clock stores live (ADR 0003).
+    // Set before any thread starts reading it.
+    std::env::set_var("NEXUS_CONFIG_DIR", config_dir);
+    std::fs::create_dir_all(config_dir)?;
+    std::fs::create_dir_all(cache_dir)?;
+    let cfg = nexus_agent::config::AgentConfig::load_or_create()?;
+    let started = Started {
+        device_id: cfg.device_id.to_string(),
+        token: cfg.auth_token.clone(),
+    };
+    let clocks = Arc::new(ClockStore::open(config_dir.join("clocks.json"))?);
+    let tombstones = Arc::new(TombstoneStore::open(config_dir.join("tombstones.json"))?);
+
+    let service = StorageService::new(Synced::new(
+        SafBackend::new(io, cache_dir),
+        clocks,
+        tombstones,
+        Arc::new(tokio::sync::Mutex::new(())),
+    ));
+    let opts = ServeOptions {
+        port,
+        auth_token: cfg.auth_token,
+        device_id: cfg.device_id,
+        display_name: display_name.to_string(),
+        enable_streaming: false,
+        fps: 0,
+        quality: String::new(),
+        approver,
+        shutdown: None,
+    };
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let (early_tx, early_rx) = std::sync::mpsc::channel::<String>();
+    let thread = std::thread::Builder::new()
+        .name("kithmesh-host".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = early_tx.send(format!("runtime: {e}"));
+                    return;
+                }
+            };
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(serve_storage(
+                    service,
+                    ServeOptions {
+                        shutdown: Some(stop_rx),
+                        ..opts
+                    },
+                ))
+            }));
+            let result = match ran {
+                Ok(r) => r,
+                Err(p) => {
+                    let what = p
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".into());
+                    Err(anyhow::anyhow!("host panicked: {what}"))
+                }
+            };
+            if let Err(e) = result {
+                record_error(&format!("{e:#}"));
+                let _ = early_tx.send(format!("{e:#}"));
+            }
+        })?;
+
+    // A server that is going to fail on startup does so within moments.
+    if let Ok(err) = early_rx.recv_timeout(Duration::from_millis(1500)) {
+        let _ = thread.join();
+        anyhow::bail!("host failed to start: {err}");
+    }
+    *slot = Some(Running {
+        stop: stop_tx,
+        thread,
+    });
+    Ok(started)
+}
+
+/// Stops the host and waits for its thread. A no-op if it is not running.
+pub fn stop_host() {
+    let running = HOST.lock().unwrap().take();
+    if let Some(r) = running {
+        let _ = r.stop.send(());
+        let _ = r.thread.join();
+    }
+}
+
+/// `NativeHost.start(bridge, approver, configDir, cacheDir, displayName, port): String`
+///
+/// Returns `"ok <device id> <token>"` or `"error <message>"`.
+#[no_mangle]
+pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_start<'l>(
+    mut env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    bridge: JObject<'l>,
+    approver: JObject<'l>,
+    config_dir: JString<'l>,
+    cache_dir: JString<'l>,
+    display_name: JString<'l>,
+    port: jni::sys::jint,
+) -> JString<'l> {
+    env.with_env(|env| -> jni::errors::Result<JString<'l>> {
+        let go = || -> Result<Started> {
+            let config = config_dir.try_to_string(env)?;
+            let cache = cache_dir.try_to_string(env)?;
+            let name = display_name.try_to_string(env)?;
+            let io = JniSafIo::new(env, &bridge).map_err(|e| anyhow::anyhow!("jni: {e}"))?;
+            let approver: Arc<dyn Approver> = Arc::new(JniApprover::new(env, &approver)?);
+            let port = u16::try_from(port).context("port out of range")?;
+            start_host(
+                io,
+                approver,
+                Path::new(&config),
+                Path::new(&cache),
+                &name,
+                port,
+            )
+        };
+        let reply = match go() {
+            Ok(s) => format!("ok {} {}", s.device_id, s.token),
+            Err(e) => format!("error {e:#}"),
+        };
+        env.new_string(reply)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `NativeHost.lastError(): String`, empty if the host never failed.
+#[no_mangle]
+pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_lastError<'l>(
+    mut env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+) -> JString<'l> {
+    env.with_env(|env| -> jni::errors::Result<JString<'l>> {
+        let msg = LAST_ERROR.lock().unwrap().clone();
+        env.new_string(msg)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `NativeHost.stop()`: stops the host started by `start`.
+#[no_mangle]
+pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_stop<'l>(
+    _env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+) {
+    stop_host();
+}
