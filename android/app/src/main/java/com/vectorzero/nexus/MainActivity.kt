@@ -44,6 +44,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onCreateOptionsMenu(menu: android.view.Menu): Boolean {
+        menu.add(0, MENU_SHARE, 0, "Share this device")
+        return true
+    }
+
+    override fun onOptionsItemSelected(item: android.view.MenuItem): Boolean {
+        if (item.itemId == MENU_SHARE) {
+            startActivity(Intent(this, com.vectorzero.nexus.host.HostActivity::class.java))
+            return true
+        }
+        return super.onOptionsItemSelected(item)
+    }
+
     override fun onResume() {
         super.onResume()
         refresh()
@@ -73,6 +86,10 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private companion object {
+        const val MENU_SHARE = 1
     }
 
     private inner class HostAdapter : RecyclerView.Adapter<HostAdapter.Holder>() {
