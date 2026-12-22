@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Debug builds only. A directory-backed DocumentsProvider that the instrumented
+             tests drive through the real framework. Only the system (MANAGE_DOCUMENTS)
+             can reach it from outside the app. -->
+        <provider
+            android:name="com.vectorzero.nexus.host.FileBackedProvider"
+            android:authorities="${applicationId}.testsaf"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+</manifest>
