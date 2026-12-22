@@ -200,8 +200,8 @@ message MkdirFileResponse {
   enum Result {
     // Directory created successfully.
     APPLIED = 0;
-    // Concurrent mkdir conflict — existing directory renamed to
-    // <path>.conflict-<device>-<timestamp>, new directory created.
+    // No longer sent. Concurrent mkdir of the same directory is merged and
+    // reported as APPLIED (ADR 0016). Kept so older peers still decode.
     CONFLICT = 1;
     // Stale request (clock is dominated by existing entry).
     STALE = 2;
@@ -209,7 +209,7 @@ message MkdirFileResponse {
   Result result = 1;
   // The authoritative clock for `path` after this operation.
   VectorClock clock = 2;
-  // Relative path of the conflict copy. Set for CONFLICT (concurrent mkdir)
-  // and for file-vs-directory conflicts where result is APPLIED.
+  // Relative path of the conflict copy. Set when a file was in the way of
+  // the new directory and was moved aside; result is APPLIED.
   string conflict_path = 3;
 }
