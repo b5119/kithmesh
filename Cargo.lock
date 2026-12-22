@@ -1937,7 +1937,11 @@ dependencies = [
  "anyhow",
  "jni",
  "nexus-agent",
+ "nexus-common",
  "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

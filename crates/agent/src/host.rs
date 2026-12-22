@@ -339,7 +339,6 @@ pub async fn run(
         gc_config,
     ));
 
-    let addr = format!("0.0.0.0:{port}").parse()?;
     // Served through the `Storage` trait (ADR 0017) so other backends can
     // sit behind the same gRPC surface.
     let service = crate::storage_service::StorageService::new(crate::synced::Synced::new(
@@ -348,6 +347,66 @@ pub async fn run(
         tombstones,
         write_lock,
     ));
+
+    serve_storage(
+        service,
+        ServeOptions {
+            port,
+            auth_token,
+            device_id,
+            display_name,
+            enable_streaming,
+            fps,
+            quality,
+            approver: Arc::new(crate::approval::ZenityApprover),
+            shutdown: None,
+        },
+    )
+    .await
+}
+
+/// Everything `serve_storage` needs besides the storage itself.
+pub struct ServeOptions {
+    pub port: u16,
+    pub auth_token: String,
+    pub device_id: nexus_common::DeviceId,
+    pub display_name: String,
+    pub enable_streaming: bool,
+    pub fps: u32,
+    pub quality: String,
+    /// Who answers "device X wants to pair". A dialog on a desktop, a
+    /// notification on a phone.
+    pub approver: Arc<dyn crate::approval::Approver>,
+    /// When this fires the server stops and its background tasks are aborted.
+    /// `None` serves until the process exits.
+    pub shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// Serves any [`Storage`](crate::storage::Storage) over TLS gRPC with mTLS and
+/// token auth, advertises it, and listens for pairing requests. Reads and
+/// writes its identity and peer list under `config::config_dir()`.
+pub async fn serve_storage<S: crate::storage::Storage + 'static>(
+    service: crate::storage_service::StorageService<S>,
+    opts: ServeOptions,
+) -> Result<()> {
+    let ServeOptions {
+        port,
+        auth_token,
+        device_id,
+        display_name,
+        enable_streaming,
+        fps,
+        quality,
+        approver,
+        shutdown,
+    } = opts;
+    // rustls needs a process-wide crypto provider before any TLS use. Installing
+    // twice is harmless, and callers other than `run` (the Android host) get here
+    // without having installed one.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let addr = format!("0.0.0.0:{port}").parse()?;
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     // Load (or generate on first run) the self-signed TLS identity.
     let tls = crate::config::load_or_create_tls_identity(&device_id)?;
@@ -388,20 +447,21 @@ pub async fn run(
         let store = peers_store.clone();
         let (cert_pem, key_pem) = (tls.cert_pem.clone(), tls.key_pem.clone());
         let token = auth_token.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::approval::run_approval_listener(
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = crate::approval::run_approval_listener_with(
                 crate::approval::APPROVAL_PORT,
                 store,
                 device_id,
                 cert_pem,
                 key_pem,
                 token,
+                approver,
             )
             .await
             {
                 tracing::warn!(error = %e, "pairing approval listener stopped");
             }
-        });
+        }));
     }
 
     // Multicast-free discovery: answer broadcast probes and announce this host on the
@@ -415,12 +475,15 @@ pub async fn run(
                 port,
                 crate::approval::APPROVAL_PORT,
             );
-            tokio::spawn(crate::beacon::run_beacon(
-                Arc::new(socket),
-                crate::beacon::BEACON_PORT,
-                beacon,
-                crate::beacon::BEACON_INTERVAL,
-            ));
+            tasks.push(tokio::spawn(async move {
+                crate::beacon::run_beacon(
+                    Arc::new(socket),
+                    crate::beacon::BEACON_PORT,
+                    beacon,
+                    crate::beacon::BEACON_INTERVAL,
+                )
+                .await
+            }));
             tracing::info!(
                 port = crate::beacon::BEACON_PORT,
                 "UDP discovery beacon started"
@@ -489,7 +552,21 @@ pub async fn run(
         router
     };
 
-    router.serve(addr).await?;
+    let served = match shutdown {
+        Some(stop) => {
+            router
+                .serve_with_shutdown(addr, async {
+                    let _ = stop.await;
+                })
+                .await
+        }
+        None => router.serve(addr).await,
+    };
+    // Stop the pairing listener and the beacon with the server.
+    for t in tasks {
+        t.abort();
+    }
+    served?;
 
     Ok(())
 }

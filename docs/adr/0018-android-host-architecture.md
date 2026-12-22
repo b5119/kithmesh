@@ -174,3 +174,30 @@ messages. The Rust side now names the operation and the likely cause.
 Still not done: the Android entry point that starts the gRPC server, TLS,
 pairing and discovery on the phone; the foreground service and folder picker;
 and a real third-party provider (the test provider is directory-backed).
+
+## Update: step 2, the host starts and serves on a device
+
+`NativeHost.start` runs the real host on Android: the Rust gRPC server over
+`Synced<SafBackend<JniSafIo>>`, with TLS, mTLS plus token auth, mDNS and beacon
+discovery, and the pairing-by-approval listener. To get there `host::run` was
+split: `serve_storage` takes any `Storage` and a `ServeOptions` (including the
+`Approver` and a shutdown signal), and the desktop `run` keeps the local
+directory, the GC loop and the zenity dialog. On Android the person is asked
+through a Kotlin `HostApprover`, called from Rust over JNI.
+
+Verified on the tablet (5 instrumented tests, all through the real server and the
+app's own gRPC client): TLS and token auth (a wrong token is `UNAUTHENTICATED`),
+mkdir and a 150 kB write landing byte for byte on the provider's storage,
+list, stat and read, a concurrent write keeping both versions, pairing denied
+leaves no trace and pairing approved stores the peer and returns the host's
+token, and stop followed by start keeps the same device id.
+
+Found on the way: the TLS crypto provider must be installed before any TLS use;
+`run` did it, the new entry point did not, and the server thread panicked with
+nothing to show for it. The host now logs to `host.log` in its config dir and
+`NativeHost.lastError()` reports a failure after startup.
+
+Still open: a foreground service and folder picker to start it without a test;
+the approval prompt as a notification; GC for SAF trees (the loop still walks a
+local directory, so it is not started on Android); network behaviour on real
+Wi-Fi (the tests connect over loopback); and a laptop mounting the tablet.
