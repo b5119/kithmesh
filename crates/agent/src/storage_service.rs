@@ -52,6 +52,9 @@ fn status(e: anyhow::Error) -> Status {
         Some(StorageError::PermissionDenied(m)) => Status::permission_denied(m.clone()),
         Some(StorageError::InvalidArgument(m)) => Status::invalid_argument(m.clone()),
         Some(StorageError::ParentIsFile(m)) => Status::failed_precondition(m.clone()),
+        // The message starts with "directory not empty" so a client can tell this
+        // from ParentIsFile, which shares the status code.
+        Some(StorageError::NotEmpty(m)) => Status::failed_precondition(m.clone()),
         None => Status::internal(format!("{e:#}")),
     }
 }

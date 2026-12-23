@@ -387,12 +387,17 @@ impl<B: Backend> Storage for Synced<B> {
 
         // The file must exist to delete it. A real rejection (such as a
         // path-escape attempt) is propagated, not masked as NOT_FOUND.
-        if self.backend.stat(path).await?.is_none() {
+        let Some(target) = self.backend.stat(path).await? else {
             return Ok(Outcome {
                 result: DeleteResult::NotFound,
                 clock: stored,
                 conflict_path: None,
             });
+        };
+        // A directory goes only when it is empty, as with rmdir(2); a tree is
+        // removed from the bottom up so every file's own delete is checked.
+        if target.is_dir && !self.backend.list(path).await?.is_empty() {
+            return Err(StorageError::NotEmpty(format!("directory not empty: {path}")).into());
         }
 
         match incoming.compare(&stored) {
@@ -740,6 +745,36 @@ mod tests {
                     ));
                     assert_eq!(s.read_file("d/f", 0, 10).await.unwrap(), b"x");
                     assert!(s.stat("d/inner").await.unwrap().is_none());
+                }
+
+                #[tokio::test]
+                async fn an_empty_directory_can_be_deleted() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    s.mkdir_file("d", &clock("a", 1), "a").await.unwrap();
+                    let r = s.delete_file("d", &clock("a", 2), "a").await.unwrap();
+                    assert_eq!(r.result, DeleteResult::Deleted);
+                    assert!(s.stat("d").await.unwrap().is_none());
+                }
+
+                #[tokio::test]
+                async fn a_directory_with_entries_cannot_be_deleted() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = host(dir.path());
+                    s.mkdir_file("d", &clock("a", 1), "a").await.unwrap();
+                    s.write_file("d/f", b"x", &clock("a", 1), "a")
+                        .await
+                        .unwrap();
+                    let err = s.delete_file("d", &clock("a", 2), "a").await.unwrap_err();
+                    assert!(matches!(
+                        err.downcast_ref::<StorageError>(),
+                        Some(StorageError::NotEmpty(_))
+                    ));
+                    // Nothing was removed, and the directory can go once it is empty.
+                    assert_eq!(s.read_file("d/f", 0, 10).await.unwrap(), b"x");
+                    s.delete_file("d/f", &clock("a", 2), "a").await.unwrap();
+                    let r = s.delete_file("d", &clock("a", 2), "a").await.unwrap();
+                    assert_eq!(r.result, DeleteResult::Deleted);
                 }
 
                 #[tokio::test]

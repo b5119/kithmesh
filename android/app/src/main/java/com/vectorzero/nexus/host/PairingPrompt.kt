@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.concurrent.CompletableFuture
@@ -67,11 +68,15 @@ class PairingPrompt(private val context: Context) : HostApprover {
     class Receiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val id = intent.getIntExtra(EXTRA_ID, -1)
-            pending[id]?.complete(intent.getBooleanExtra(EXTRA_ANSWER, false))
+            val yes = intent.getBooleanExtra(EXTRA_ANSWER, false)
+            // Logged so a host log can show that a person (not a bug) answered.
+            Log.i(TAG, "pairing request $id answered ${if (yes) "Pair" else "Deny"} from the notification")
+            pending[id]?.complete(yes)
         }
     }
 
     companion object {
+        private const val TAG = "KithmeshPairing"
         const val TIMEOUT_SECONDS = 60L
         private const val CHANNEL = "pairing"
         private const val NOTIFICATION_BASE = 1000

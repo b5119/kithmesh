@@ -123,6 +123,11 @@ impl InodeTable {
     }
 
     /// Returns true if the path is known to be a directory.
+    /// Forgets that `path` was a directory, after it is removed.
+    fn forget_dir(&mut self, path: &str) {
+        self.dirs.remove(path);
+    }
+
     fn is_dir(&self, path: &str) -> bool {
         self.dirs.contains(path)
     }
@@ -816,6 +821,11 @@ impl Filesystem for NexusFuse {
             format!("{parent_path}/{name_str}")
         };
 
+        // unlink(2) is for files; a directory goes through rmdir.
+        if self.inodes.lock().unwrap().is_dir(&path) {
+            return reply.error(Errno::EISDIR);
+        }
+
         // Stamp this client's counter and send the delete; the host applies the
         // tombstone / delete-vs-edit policy (ADR 0008).
         let mut clock = self.client_clocks.get(&path);
@@ -854,6 +864,108 @@ impl Filesystem for NexusFuse {
             Err(e) => {
                 tracing::warn!(error = %e, %path, "delete failed");
                 reply.error(Errno::EIO);
+            }
+        }
+    }
+
+    fn mkdir(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &std::ffi::OsStr,
+        _mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let parent_path = {
+            let mut table = self.inodes.lock().unwrap();
+            match table.path_for_ino(parent.0) {
+                Some(p) => p,
+                None => return reply.error(Errno::ENOENT),
+            }
+        };
+        let name_str = name.to_string_lossy().to_string();
+        let path = if parent_path == "/" {
+            format!("/{name_str}")
+        } else {
+            format!("{parent_path}/{name_str}")
+        };
+
+        let mut clock = self.client_clocks.get(&path);
+        clock.increment(&self.device_id);
+        let resp = self
+            .runtime
+            .block_on(self.client.mkdir_file(&path, &clock, &self.device_id));
+        match resp {
+            Ok(r) => {
+                // Adopt the host's authoritative clock for the directory (ADR 0016).
+                let host_clock = proto_to_clock(&r.clock);
+                let _ = self.client_clocks.put(&path, clock.merge(&host_clock));
+                let ino = {
+                    let mut table = self.inodes.lock().unwrap();
+                    table.track_dir(&path);
+                    table.ino_for_path(&path)
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let entry = nexus_proto::fs::v1::FileEntry {
+                    name: name_str,
+                    is_dir: true,
+                    size_bytes: 0,
+                    modified_unix: now,
+                };
+                reply.entry(&TTL, &Self::entry_to_attr(ino, &entry), Generation(0));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, %path, "mkdir failed");
+                reply.error(errno_for(&e));
+            }
+        }
+    }
+
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        let parent_path = {
+            let mut table = self.inodes.lock().unwrap();
+            match table.path_for_ino(parent.0) {
+                Some(p) => p,
+                None => return reply.error(Errno::ENOENT),
+            }
+        };
+        let name_str = name.to_string_lossy().to_string();
+        let path = if parent_path == "/" {
+            format!("/{name_str}")
+        } else {
+            format!("{parent_path}/{name_str}")
+        };
+
+        // rmdir on a file is ENOTDIR, which the host would not tell us on its own.
+        match self.runtime.block_on(self.client.stat(&path)) {
+            Ok(Some(e)) if !e.is_dir => return reply.error(Errno::ENOTDIR),
+            Ok(None) => return reply.error(Errno::ENOENT),
+            Ok(Some(_)) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, %path, "rmdir: stat failed");
+                return reply.error(Errno::EIO);
+            }
+        }
+
+        let mut clock = self.client_clocks.get(&path);
+        clock.increment(&self.device_id);
+        let resp = self
+            .runtime
+            .block_on(self.client.delete_file(&path, &clock, &self.device_id));
+        match resp {
+            Ok(r) => {
+                let host_clock = proto_to_clock(&r.clock);
+                let _ = self.client_clocks.put(&path, clock.merge(&host_clock));
+                self.inodes.lock().unwrap().forget_dir(&path);
+                reply.ok();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, %path, "rmdir failed");
+                reply.error(errno_for(&e));
             }
         }
     }
@@ -959,6 +1071,23 @@ impl Filesystem for NexusFuse {
                 reply.error(Errno::EIO);
             }
         }
+    }
+}
+
+/// Maps a host error to the errno a failed `mkdir`/`rmdir` should report.
+fn errno_for(e: &anyhow::Error) -> Errno {
+    match e.downcast_ref::<tonic::Status>() {
+        Some(st) => match st.code() {
+            tonic::Code::NotFound => Errno::ENOENT,
+            tonic::Code::PermissionDenied => Errno::EACCES,
+            tonic::Code::InvalidArgument => Errno::EINVAL,
+            tonic::Code::FailedPrecondition if st.message().starts_with("directory not empty") => {
+                Errno::ENOTEMPTY
+            }
+            tonic::Code::FailedPrecondition => Errno::ENOTDIR,
+            _ => Errno::EIO,
+        },
+        None => Errno::EIO,
     }
 }
 
@@ -1068,5 +1197,43 @@ mod tests {
         table.ino_for_path("/b");
         assert!(table.peek_ino("/d").is_none(), "/d was evicted");
         assert!(!table.is_dir("/d"), "dirs must not outlive the LRU entry");
+    }
+}
+
+#[cfg(test)]
+mod errno_tests {
+    use super::*;
+
+    fn status(code: tonic::Code, msg: &str) -> anyhow::Error {
+        tonic::Status::new(code, msg).into()
+    }
+
+    #[test]
+    fn host_errors_map_to_the_errno_a_shell_expects() {
+        let not_empty = status(tonic::Code::FailedPrecondition, "directory not empty: /d");
+        assert_eq!(errno_for(&not_empty).code(), Errno::ENOTEMPTY.code());
+        let file_parent = status(tonic::Code::FailedPrecondition, "parent path is a file");
+        assert_eq!(errno_for(&file_parent).code(), Errno::ENOTDIR.code());
+        assert_eq!(
+            errno_for(&status(tonic::Code::NotFound, "x")).code(),
+            Errno::ENOENT.code()
+        );
+        assert_eq!(
+            errno_for(&status(tonic::Code::PermissionDenied, "x")).code(),
+            Errno::EACCES.code()
+        );
+        assert_eq!(
+            errno_for(&anyhow::anyhow!("boom")).code(),
+            Errno::EIO.code()
+        );
+    }
+
+    #[test]
+    fn a_removed_directory_is_forgotten() {
+        let mut t = InodeTable::new();
+        t.track_dir("/d");
+        assert!(t.is_dir("/d"));
+        t.forget_dir("/d");
+        assert!(!t.is_dir("/d"));
     }
 }

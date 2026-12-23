@@ -224,9 +224,17 @@ impl Backend for LocalFs {
 
     async fn remove_file(&self, path: &str) -> Result<()> {
         let resolved = self.resolve(path)?;
-        tokio::fs::remove_file(&resolved)
+        // A file, or an empty directory (the caller has checked it is empty).
+        let is_dir = tokio::fs::symlink_metadata(&resolved)
             .await
-            .map_err(|e| io("delete failed", e))
+            .map_err(|e| io("delete failed", e))?
+            .is_dir();
+        if is_dir {
+            tokio::fs::remove_dir(&resolved).await
+        } else {
+            tokio::fs::remove_file(&resolved).await
+        }
+        .map_err(|e| io("delete failed", e))
     }
 
     async fn rename(&self, old: &str, new: &str) -> Result<()> {
