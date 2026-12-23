@@ -302,12 +302,16 @@ pub fn start_host(
     let clocks = Arc::new(ClockStore::open(config_dir.join("clocks.json"))?);
     let tombstones = Arc::new(TombstoneStore::open(config_dir.join("tombstones.json"))?);
 
-    let service = StorageService::new(Synced::new(
-        SafBackend::new(io, cache_dir),
-        clocks,
-        tombstones,
-        Arc::new(tokio::sync::Mutex::new(())),
-    ));
+    let backend = SafBackend::new(io, cache_dir);
+    let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+    // Kept to sweep clocks and tombstones of files that no longer exist (ADR 0011).
+    let gc = (
+        backend.clone(),
+        clocks.clone(),
+        tombstones.clone(),
+        write_lock.clone(),
+    );
+    let service = StorageService::new(Synced::new(backend, clocks, tombstones, write_lock));
     let opts = ServeOptions {
         port,
         auth_token: cfg.auth_token,
@@ -337,13 +341,29 @@ pub fn start_host(
                 }
             };
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                rt.block_on(serve_storage(
+                let (backend, clocks, tombstones, write_lock) = gc;
+                // A sweep stats every tracked path over the bridge, so it is slow on a big
+                // tree: once a day, the same limits as the desktop defaults.
+                let sweeper = rt.spawn(nexus_agent::host::gc_loop(
+                    backend,
+                    clocks,
+                    tombstones,
+                    write_lock,
+                    nexus_agent::host::GcConfig {
+                        interval: Duration::from_secs(24 * 3600),
+                        tombstone_ttl: Duration::from_secs(24 * 3600),
+                        max_entries: 50_000,
+                    },
+                ));
+                let served = rt.block_on(serve_storage(
                     service,
                     ServeOptions {
                         shutdown: Some(stop_rx),
                         ..opts
                     },
-                ))
+                ));
+                sweeper.abort();
+                served
             }));
             let result = match ran {
                 Ok(r) => r,

@@ -13,6 +13,7 @@
 // rather than crate-wide, so the lint stays active everywhere else.
 #![allow(clippy::result_large_err)]
 
+use crate::backend::Backend;
 use anyhow::Result;
 #[cfg(test)]
 use nexus_common::VectorClock;
@@ -21,7 +22,7 @@ use nexus_proto::fs::v1::file_service_server::FileServiceServer;
 #[cfg(not(target_os = "android"))]
 use nexus_proto::stream::v1::stream_service_server::StreamServiceServer;
 use rustls_pki_types::CertificateDer;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
@@ -145,10 +146,16 @@ where
     }
 }
 
+/// Whether `key` still exists in the backend. A backend error counts as "exists":
+/// GC removes bookkeeping only when it is sure the file is gone.
+async fn still_exists<B: Backend>(backend: &B, key: &str) -> bool {
+    !matches!(backend.stat(key).await, Ok(None))
+}
+
 /// Run one GC sweep cycle: TTL pass then cap enforcement.
 /// `now` is a unix timestamp in seconds (injected for testability).
-async fn gc_sweep(
-    root: &Path,
+pub async fn gc_sweep<B: Backend>(
+    backend: &B,
     clocks: &ClockStore,
     tombstones: &TombstoneStore,
     write_lock: &tokio::sync::Mutex<()>,
@@ -162,14 +169,14 @@ async fn gc_sweep(
     let mut expired: Vec<String> = Vec::new();
     for (i, (key, entry)) in tombstones.entries().into_iter().enumerate() {
         if i % 256 == 255 {
-            tokio::task::yield_now().await; // the exists() syscalls below are blocking
+            tokio::task::yield_now().await;
         }
         if entry.created_at > 0 && now.saturating_sub(entry.created_at) >= ttl_secs {
             // TOCTOU: file existence is checked outside write_lock, so a
             // concurrent write could recreate the file between this check
             // and the removal. Worst case: we remove a valid entry one sweep
             // early — acceptable per ADR 0011 (conservative default).
-            if !root.join(&key).exists() {
+            if !still_exists(backend, &key).await {
                 expired.push(key);
             }
         }
@@ -186,7 +193,7 @@ async fn gc_sweep(
         if i % 256 == 255 {
             tokio::task::yield_now().await;
         }
-        if !root.join(&key).exists() && !tombstones.contains(&key) {
+        if !tombstones.contains(&key) && !still_exists(backend, &key).await {
             orphaned.push(key);
         }
     }
@@ -211,8 +218,12 @@ async fn gc_sweep(
     }
 
     if clock_count > config.max_entries {
-        let mut entries: Vec<_> = clocks.entries();
-        entries.retain(|(key, _)| !root.join(key).exists() && !tombstones.contains(key));
+        let mut entries: Vec<_> = Vec::new();
+        for (key, e) in clocks.entries() {
+            if !tombstones.contains(&key) && !still_exists(backend, &key).await {
+                entries.push((key, e));
+            }
+        }
 
         if entries.is_empty() {
             tracing::warn!(
@@ -245,8 +256,10 @@ async fn gc_sweep(
     Ok(())
 }
 
-async fn gc_loop(
-    root: PathBuf,
+/// Sweeps every `config.interval` until the task is aborted. Spawned by `run` for a
+/// directory and by the Android host for a SAF tree.
+pub async fn gc_loop<B: Backend>(
+    backend: B,
     clocks: Arc<ClockStore>,
     tombstones: Arc<TombstoneStore>,
     write_lock: Arc<tokio::sync::Mutex<()>>,
@@ -255,7 +268,7 @@ async fn gc_loop(
     loop {
         tokio::time::sleep(config.interval).await;
         let now = unix_now();
-        if let Err(e) = gc_sweep(&root, &clocks, &tombstones, &write_lock, &config, now).await {
+        if let Err(e) = gc_sweep(&backend, &clocks, &tombstones, &write_lock, &config, now).await {
             tracing::warn!("GC sweep failed: {e}");
         }
     }
@@ -332,7 +345,7 @@ pub async fn run(
         max_entries: max_store_entries,
     };
     tokio::spawn(gc_loop(
-        root.clone(),
+        crate::local_fs::LocalFs::new(&root)?,
         clocks.clone(),
         tombstones.clone(),
         write_lock.clone(),
@@ -1211,9 +1224,16 @@ mod tests {
             tombstone_ttl: std::time::Duration::from_secs(1),
             max_entries: 50000,
         };
-        gc_sweep(dir.path(), &clocks, &ts, &write_lock, &config, 100)
-            .await
-            .unwrap();
+        gc_sweep(
+            &crate::local_fs::LocalFs::new(dir.path()).unwrap(),
+            &clocks,
+            &ts,
+            &write_lock,
+            &config,
+            100,
+        )
+        .await
+        .unwrap();
 
         // "old.txt" (created_at=1) past TTL → removed
         assert_eq!(ts.len(), 1, "only old2.txt should remain");
@@ -1239,9 +1259,16 @@ mod tests {
             tombstone_ttl: std::time::Duration::from_secs(1),
             max_entries: 0, // aggressive cap
         };
-        gc_sweep(dir.path(), &clocks, &tombstones, &write_lock, &config, 100)
-            .await
-            .unwrap();
+        gc_sweep(
+            &crate::local_fs::LocalFs::new(dir.path()).unwrap(),
+            &clocks,
+            &tombstones,
+            &write_lock,
+            &config,
+            100,
+        )
+        .await
+        .unwrap();
 
         // Live file's clock entry MUST be preserved.
         assert_eq!(clocks.get("live.txt").get("dell"), 1);
@@ -1284,9 +1311,16 @@ mod tests {
             tombstone_ttl: std::time::Duration::from_secs(9999), // no TTL eviction
             max_entries: 1,
         };
-        gc_sweep(dir.path(), &clocks, &ts, &write_lock, &config, 100)
-            .await
-            .unwrap();
+        gc_sweep(
+            &crate::local_fs::LocalFs::new(dir.path()).unwrap(),
+            &clocks,
+            &ts,
+            &write_lock,
+            &config,
+            100,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(ts.len(), 1, "only 1 entry should remain after cap eviction");
         assert!(
@@ -1315,9 +1349,16 @@ mod tests {
             tombstone_ttl: std::time::Duration::from_secs(1),
             max_entries: 2,
         };
-        gc_sweep(dir.path(), &clocks, &tombstones, &write_lock, &config, 100)
-            .await
-            .unwrap();
+        gc_sweep(
+            &crate::local_fs::LocalFs::new(dir.path()).unwrap(),
+            &clocks,
+            &tombstones,
+            &write_lock,
+            &config,
+            100,
+        )
+        .await
+        .unwrap();
 
         // All live entries still present.
         for i in 0..5 {
@@ -1328,6 +1369,36 @@ mod tests {
                 "{name} should be preserved"
             );
         }
+    }
+
+    /// GC works the same over a SAF tree: a clock for a file that is gone is removed,
+    /// a clock for a file that is still there is kept.
+    #[tokio::test]
+    async fn gc_sweeps_a_saf_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("live.txt"), b"x").unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let backend = crate::saf_backend::SafBackend::new(
+            crate::saf_backend::fake::DirSaf::new(dir.path()),
+            cache.path(),
+        );
+        let clocks = temp_store();
+        clocks.put("live.txt", clock(&[("a", 1)])).unwrap();
+        clocks.put("gone.txt", clock(&[("a", 1)])).unwrap();
+        let ts = temp_tombstone_store();
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let config = GcConfig {
+            interval: std::time::Duration::from_secs(1),
+            tombstone_ttl: std::time::Duration::from_secs(10),
+            max_entries: 1000,
+        };
+
+        gc_sweep(&backend, &clocks, &ts, &write_lock, &config, 100)
+            .await
+            .unwrap();
+
+        assert!(clocks.contains("live.txt"));
+        assert!(!clocks.contains("gone.txt"));
     }
 
     #[tokio::test]
@@ -1360,9 +1431,16 @@ mod tests {
             tombstone_ttl: std::time::Duration::from_secs(1),
             max_entries: 50000,
         };
-        gc_sweep(dir.path(), &clocks, &ts, &write_lock, &config, 100)
-            .await
-            .unwrap();
+        gc_sweep(
+            &crate::local_fs::LocalFs::new(dir.path()).unwrap(),
+            &clocks,
+            &ts,
+            &write_lock,
+            &config,
+            100,
+        )
+        .await
+        .unwrap();
 
         // The contested entry was NOT removed (lock was held).
         assert_eq!(ts.len(), 1, "contested entry should not be removed");

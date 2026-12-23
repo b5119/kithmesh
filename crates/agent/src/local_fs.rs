@@ -27,6 +27,7 @@ impl Drop for StagedFile {
     }
 }
 
+#[derive(Clone)]
 pub struct LocalFs {
     root: PathBuf,
 }

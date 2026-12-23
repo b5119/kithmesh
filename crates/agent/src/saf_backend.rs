@@ -83,6 +83,16 @@ pub struct SafBackend<I> {
     cache_dir: PathBuf,
 }
 
+// Not derived: `I` need not be `Clone`, the handle to it is shared.
+impl<I> Clone for SafBackend<I> {
+    fn clone(&self) -> Self {
+        Self {
+            io: self.io.clone(),
+            cache_dir: self.cache_dir.clone(),
+        }
+    }
+}
+
 /// Normalizes a client path. `..` is refused rather than resolved, so a
 /// request can never name anything outside the granted tree.
 fn normalize(path: &str) -> Result<String> {
