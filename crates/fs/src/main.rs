@@ -64,9 +64,16 @@ enum Command {
         #[arg(long)]
         host: String,
 
-        /// 6-digit pairing code displayed by the host.
-        #[arg(long)]
+        /// 6-digit pairing code displayed by the host. Not used with --approval.
+        #[arg(long, default_value = "", required_unless_present = "approval")]
         code: String,
+
+        /// Ask the person at the host to approve this device (Android hosts), instead of
+        /// typing a code. The host's certificate is fetched first and a 4-digit code
+        /// derived from it is printed; it must match the code on the host's prompt.
+        /// Talks to the approval listener, port 50053 unless the host includes one.
+        #[arg(long)]
+        approval: bool,
 
         /// Human-readable display name for this device (shown on the host).
         #[arg(long, default_value = "")]
@@ -157,7 +164,7 @@ async fn main() -> Result<()> {
                         remote.clone().unwrap(),
                         String::new(),
                         entry.cert_pem,
-                        Some((cert_pem, key_pem)),
+                        Some((cert_pem, key_pem, entry.auth_token)),
                         cert_device_id,
                     )
                 } else {
@@ -177,9 +184,15 @@ async fn main() -> Result<()> {
             tracing::info!(device_id = %effective_device_id, "client identity loaded");
 
             let client = match maybe_client_identity {
-                Some((cert_pem, key_pem)) => {
-                    grpc_client::RemoteFs::connect_trusted(remote_addr, ca_pem, cert_pem, key_pem)
-                        .await?
+                Some((cert_pem, key_pem, auth_token)) => {
+                    grpc_client::RemoteFs::connect_trusted(
+                        remote_addr,
+                        ca_pem,
+                        cert_pem,
+                        key_pem,
+                        auth_token,
+                    )
+                    .await?
                 }
                 None => grpc_client::RemoteFs::connect(remote_addr, ca_pem, token_val).await?,
             };
@@ -199,6 +212,7 @@ async fn main() -> Result<()> {
         Command::Pair {
             host,
             code,
+            approval,
             display_name,
             cert_path,
             ca_cert,
@@ -237,14 +251,43 @@ async fn main() -> Result<()> {
                 "extracting device ID from client cert; is this a valid nexus-agent cert.pem?",
             )?;
 
-            let (host_id, host_cert_pem) = pairing::pair_with_host(
+            // Approval pairing: look at the host's certificate once, show the short code
+            // derived from it, then pair against exactly that certificate. The person
+            // compares the code with the one on the host's prompt before tapping Pair.
+            let (ca_cert_pem, port) = if approval {
+                let (pem, fingerprint) = match ca_cert_pem {
+                    Some(pem) => {
+                        let fp = {
+                            let mut r = std::io::BufReader::new(pem.as_bytes());
+                            let der = rustls_pemfile::certs(&mut r)
+                                .next()
+                                .context("no certificate in --ca-cert")??;
+                            nexus_common::der_fingerprint(der.as_ref())
+                        };
+                        (pem, fp)
+                    }
+                    None => pairing::fetch_host_cert(&host, 50053).await?,
+                };
+                let sas =
+                    nexus_common::short_auth_string(&cert_device_id.to_string(), &fingerprint);
+                println!("Pairing code: {sas}");
+                println!("Check that the host shows the same code, then tap Pair on it (60 s).");
+                (Some(pem), 50053)
+            } else {
+                (ca_cert_pem, 50052)
+            };
+
+            let (host_id, host_cert_pem, host_token) = pairing::pair_with_host(
                 &host,
-                50052,
+                port,
                 &code,
-                &cert_pem,
-                &cert_device_id,
-                &display_name,
+                &pairing::Initiator {
+                    cert_pem: &cert_pem,
+                    device_id: &cert_device_id,
+                    display_name: &display_name,
+                },
                 ca_cert_pem.as_deref(),
+                approval,
             )
             .await?;
 
@@ -255,6 +298,7 @@ async fn main() -> Result<()> {
                 &nexus_common::DeviceId(host_device_id),
                 host_cert_pem,
                 host_device_id.to_string(),
+                host_token,
             )?;
 
             // Strip any existing port from `host` so the hint URL does not end
@@ -283,7 +327,7 @@ async fn resolve_via_mdns(
     String,
     String,
     String,
-    Option<(String, String)>,
+    Option<(String, String, String)>,
     nexus_common::DeviceId,
 )> {
     let daemon = mdns_sd::ServiceDaemon::new()?;
@@ -392,7 +436,7 @@ async fn resolve_via_mdns(
         remote,
         String::new(),
         entry.cert_pem,
-        Some((cert_pem, key_pem)),
+        Some((cert_pem, key_pem, entry.auth_token)),
         cert_device_id,
     ))
 }

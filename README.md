@@ -157,6 +157,17 @@ it prints a one-time 6-digit code that expires in 60 s:
 ./target/debug/nexus-mount pair --host 192.168.1.50 --code 123456
 ```
 
+An Android host (the app's **Share this device** screen) pairs by approval instead. The
+client prints a 4-digit code, the tablet shows the same code in a Pair / Deny notification,
+and you tap Pair after checking they match:
+
+```bash
+./target/debug/nexus-mount pair --host 192.168.1.60 --approval --display-name "laptop"
+```
+
+A host trusts a newly paired device's certificate only after it restarts; until then the
+paired client falls back to the host's token, which pairing hands over.
+
 **2. Serve and mount.** First run generates `agent.json` (device id + auth token) and
 `cert.pem`/`key.pem` under `~/.config/nexus/` (or `$NEXUS_CONFIG_DIR`).
 
