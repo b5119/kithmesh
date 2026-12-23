@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
 use tonic::{transport::Server, Request, Response, Status};
 
 use nexus_common::DeviceId;
@@ -34,13 +33,7 @@ pub const APPROVAL_PORT: u16 = 50053;
 /// How long the user has to answer the dialog.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 4-digit code both sides display: first 4 bytes of
-/// `SHA-256("<initiator device id>|<host certificate fingerprint>")` mod 10,000.
-pub fn short_auth_string(initiator_device_id: &str, host_cert_fingerprint_hex: &str) -> String {
-    let digest = Sha256::digest(format!("{initiator_device_id}|{host_cert_fingerprint_hex}"));
-    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 10_000;
-    format!("{n:04}")
-}
+pub use nexus_common::short_auth_string;
 
 /// Makes an untrusted device name safe to show: no control characters, trimmed, at most
 /// 40 characters; empty names become "an unnamed device".

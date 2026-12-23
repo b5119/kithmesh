@@ -1950,6 +1950,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.18",
  "uuid",
 ]
@@ -1959,6 +1960,7 @@ name = "nexus-fs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "fuser",
  "libc",
@@ -1968,9 +1970,11 @@ dependencies = [
  "nexus-proto",
  "rcgen",
  "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tracing",

@@ -73,13 +73,14 @@ impl RemoteFs {
     ///   certificate and private key, presented to the server during the
     ///   TLS handshake for mutual authentication.
     ///
-    /// No auth token is sent — the server authenticates the caller via the
-    /// client certificate verified against the peer trust store.
+    /// The server authenticates the caller via the client certificate verified
+    /// against its peer trust store, or by `token` when it has not reloaded that yet.
     pub async fn connect_trusted(
         addr: String,
         ca_pem: String,
         client_cert_pem: String,
         client_key_pem: String,
+        token: String,
     ) -> Result<Self> {
         let tls = ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(ca_pem))
@@ -94,12 +95,10 @@ impl RemoteFs {
             .await
             .context("connecting to remote agent (mTLS handshake failed?)")?;
 
-        // Empty token placeholder — the authed() helper will set an
-        // x-nexus-token header with this value, but the server's mTLS
-        // path takes precedence and never checks the token when a valid
-        // client cert is presented.
-        let token: MetadataValue<Ascii> =
-            String::new().parse().expect("empty string is valid ASCII");
+        // The host's token, if pairing gave us one. The server's mTLS path takes
+        // precedence when a valid client cert is presented; the token covers a host
+        // that has not reloaded its trust list since we paired.
+        let token: MetadataValue<Ascii> = token.parse().context("auth token must be ASCII")?;
 
         let me = Self {
             client: FileServiceClient::new(channel),

@@ -1,3 +1,6 @@
+pub mod sas;
+pub use sas::{der_fingerprint, short_auth_string};
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
