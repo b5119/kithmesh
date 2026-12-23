@@ -319,6 +319,76 @@ async fn main() -> Result<()> {
     }
 }
 
+/// UDP port hosts announce on (`nexus-agent`'s beacon).
+const BEACON_PORT: u16 = 50054;
+
+/// Parses a host beacon: `NEXUS1 \t device id \t name \t data port \t approval port`.
+/// Returns the device id and the data port.
+fn parse_beacon(payload: &[u8]) -> Option<(String, u16)> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let mut parts = text.split('\t');
+    if parts.next()? != "NEXUS1" {
+        return None;
+    }
+    let device_id = parts.next()?.to_string();
+    let _name = parts.next()?;
+    let data_port: u16 = parts.next()?.parse().ok()?;
+    let _approve: u16 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || uuid::Uuid::parse_str(&device_id).is_err() {
+        return None;
+    }
+    Some((device_id, data_port))
+}
+
+/// Listens for host beacons for `window`, in the background. Unlike mDNS this works on
+/// networks that drop multicast, and the address is where the beacon came from, so it
+/// is always one that can be dialled. Returns (device id, address, data port) per host.
+/// If the port is taken (an agent runs on this machine) nothing is heard, which is fine.
+fn listen_for_beacons(
+    window: std::time::Duration,
+) -> std::thread::JoinHandle<Vec<(String, std::net::IpAddr, u16)>> {
+    std::thread::spawn(move || {
+        let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", BEACON_PORT)) else {
+            return Vec::new();
+        };
+        let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+        let mut buf = [0u8; 512];
+        let end = std::time::Instant::now() + window;
+        let mut found: Vec<(String, std::net::IpAddr, u16)> = Vec::new();
+        while std::time::Instant::now() < end {
+            if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                if let Some((id, port)) = parse_beacon(&buf[..n]) {
+                    if !found.iter().any(|(i, _, _)| *i == id) {
+                        found.push((id, from.ip(), port));
+                    }
+                }
+            }
+        }
+        found
+    })
+}
+
+/// Picks the address to dial from what a host announced: a normal IPv4 address first,
+/// then a global IPv6 one. Loopback, link-local (IPv6 needs a scope id to dial, which
+/// mDNS does not carry, so it fails with EINVAL) and unspecified addresses are skipped.
+fn pick_address(addrs: impl IntoIterator<Item = std::net::IpAddr>) -> Option<std::net::IpAddr> {
+    use std::net::IpAddr;
+    let usable: Vec<IpAddr> = addrs
+        .into_iter()
+        .filter(|a| match a {
+            IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_loopback() && !v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                !v6.is_unspecified() && !v6.is_loopback() && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
+        })
+        .collect();
+    usable
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| usable.first())
+        .copied()
+}
+
 /// Resolve a host address via mDNS discovery, filtering to paired hosts.
 async fn resolve_via_mdns(
     host_id: Option<&str>,
@@ -338,6 +408,7 @@ async fn resolve_via_mdns(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let mut discovered = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let beacons = listen_for_beacons(std::time::Duration::from_secs(timeout_secs));
 
     while std::time::Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -353,13 +424,15 @@ async fn resolve_via_mdns(
                 if device_id.is_empty() || !seen.insert(device_id.clone()) {
                     continue;
                 }
-                let addr = info
-                    .get_addresses()
-                    .iter()
-                    .copied()
-                    .find(|a| !a.is_unspecified())
-                    .ok_or_else(|| anyhow::anyhow!("no usable address for mDNS service"))?;
-                discovered.push((device_id, addr, info.get_port()));
+                // A host that announced no address we can dial (some Android builds only
+                // announce IPv6 link-local) may still be heard on the UDP beacon below.
+                match pick_address(info.get_addresses().iter().copied()) {
+                    Some(addr) => discovered.push((device_id, addr, info.get_port())),
+                    None => {
+                        seen.remove(&device_id);
+                        tracing::debug!(%device_id, "mDNS announced no dialable address");
+                    }
+                }
             }
             Ok(_) => {}
             Err(_) if std::time::Instant::now() < deadline => {}
@@ -367,6 +440,12 @@ async fn resolve_via_mdns(
                 tracing::warn!(error = %e, "mDNS recv error");
                 break;
             }
+        }
+    }
+
+    for (device_id, addr, port) in beacons.join().unwrap_or_default() {
+        if seen.insert(device_id.clone()) {
+            discovered.push((device_id, addr, port));
         }
     }
 
@@ -439,4 +518,59 @@ async fn resolve_via_mdns(
         Some((cert_pem, key_pem, entry.auth_token)),
         cert_device_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_beacon, pick_address};
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn prefers_a_normal_ipv4_address() {
+        let got = pick_address([ip("fe80::1"), ip("2001:db8::7"), ip("192.168.89.25")]);
+        assert_eq!(got, Some(ip("192.168.89.25")));
+    }
+
+    #[test]
+    fn never_picks_a_link_local_ipv6_address() {
+        assert_eq!(pick_address([ip("fe80::dead:beef")]), None);
+        let got = pick_address([ip("fe80::1"), ip("2001:db8::7")]);
+        assert_eq!(got, Some(ip("2001:db8::7")));
+    }
+
+    #[test]
+    fn skips_loopback_and_unspecified() {
+        assert_eq!(
+            pick_address([ip("127.0.0.1"), ip("0.0.0.0"), ip("::1")]),
+            None
+        );
+        assert_eq!(
+            pick_address([ip("169.254.1.2"), ip("10.0.0.4")]),
+            Some(ip("10.0.0.4"))
+        );
+    }
+
+    #[test]
+    fn parses_a_beacon_like_the_host_sends_it() {
+        let b = b"NEXUS1\t5aead7d6-abce-49e3-8994-0376f90da523\tIN-101\t50051\t50053";
+        assert_eq!(
+            parse_beacon(b),
+            Some(("5aead7d6-abce-49e3-8994-0376f90da523".to_string(), 50051))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_beacons() {
+        assert_eq!(parse_beacon(b"NEXUS2\tx\ty\t1\t2"), None);
+        assert_eq!(parse_beacon(b"NEXUS1\tnot-a-uuid\tn\t1\t2"), None);
+        assert_eq!(
+            parse_beacon(b"NEXUS1\t5aead7d6-abce-49e3-8994-0376f90da523\tn\t1\t2\textra"),
+            None
+        );
+        assert_eq!(parse_beacon(&[0xff, 0xfe]), None);
+    }
 }
