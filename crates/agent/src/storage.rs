@@ -144,6 +144,8 @@ pub enum StorageError {
     /// A path component that must be a directory is a file, so nothing can be
     /// created below it (ADR 0016). Nothing is changed.
     ParentIsFile(String),
+    /// A directory cannot be deleted while it still has entries. Nothing is changed.
+    NotEmpty(String),
 }
 
 impl fmt::Display for StorageError {
@@ -152,7 +154,8 @@ impl fmt::Display for StorageError {
             StorageError::NotFound(m)
             | StorageError::PermissionDenied(m)
             | StorageError::InvalidArgument(m)
-            | StorageError::ParentIsFile(m) => f.write_str(m),
+            | StorageError::ParentIsFile(m)
+            | StorageError::NotEmpty(m) => f.write_str(m),
         }
     }
 }

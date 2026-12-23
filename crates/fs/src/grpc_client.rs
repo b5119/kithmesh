@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use nexus_proto::fs::v1::FileEntry;
 use nexus_proto::fs::v1::{
     file_service_client::FileServiceClient, DeleteFileRequest, DeleteFileResponse, ListDirRequest,
-    ReadFileRequest, RenameFileRequest, RenameFileResponse, StatRequest, WriteFileChunk,
-    WriteFileRequest, WriteFileResponse,
+    MkdirFileRequest, MkdirFileResponse, ReadFileRequest, RenameFileRequest, RenameFileResponse,
+    StatRequest, WriteFileChunk, WriteFileRequest, WriteFileResponse,
 };
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
@@ -303,6 +303,27 @@ impl RemoteFs {
             .rename_file(self.authed(RenameFileRequest {
                 old_path: old_path.to_string(),
                 new_path: new_path.to_string(),
+                clock: Some(nexus_proto::fs::v1::VectorClock {
+                    counters: clock.0.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                }),
+                writer_device_id: writer_device_id.to_string(),
+            }))
+            .await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Creates the directory `path` on the host, carrying this client's clock for it
+    /// (ADR 0016). Returns the host's decision and the authoritative clock.
+    pub async fn mkdir_file(
+        &self,
+        path: &str,
+        clock: &nexus_common::VectorClock,
+        writer_device_id: &str,
+    ) -> Result<MkdirFileResponse> {
+        let mut client = self.client.clone();
+        let resp = client
+            .mkdir_file(self.authed(MkdirFileRequest {
+                path: path.to_string(),
                 clock: Some(nexus_proto::fs::v1::VectorClock {
                     counters: clock.0.iter().map(|(k, v)| (k.clone(), *v)).collect(),
                 }),
