@@ -181,3 +181,28 @@ object SafeArea {
     fun clamp(x: Float, y: Float, maxX: Float, maxY: Float): Pair<Float, Float> =
         x.coerceIn(maxX * EDGE_X, maxX * (1 - EDGE_X)) to y.coerceIn(maxY * EDGE_Y, maxY * (1 - EDGE_Y))
 }
+
+/**
+ * Fast typing outruns the field: `ACTION_SET_TEXT` returns before the text is readable back, so a
+ * second key read the old text and overwrote the first. For a moment after setting a field's
+ * text, the next edit builds on what was set, not on what is read.
+ */
+class TypingState(private val nowMs: () -> Long = System::currentTimeMillis) {
+    private var fieldKey: String? = null
+    private var text = ""
+    private var at = 0L
+
+    /** The new text for the field [key] given what it reports as [current]. Remember it with the result. */
+    fun apply(key: String, current: String, change: (String) -> String): String {
+        val base = if (key == fieldKey && nowMs() - at < TRUST_MS) text else current
+        val next = change(base)
+        fieldKey = key
+        text = next
+        at = nowMs()
+        return next
+    }
+
+    companion object {
+        const val TRUST_MS = 1500L
+    }
+}
