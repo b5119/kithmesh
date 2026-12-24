@@ -19,7 +19,6 @@ use anyhow::Result;
 use nexus_common::VectorClock;
 use nexus_common::{ClockStore, TombstoneStore};
 use nexus_proto::fs::v1::file_service_server::FileServiceServer;
-#[cfg(not(target_os = "android"))]
 use nexus_proto::stream::v1::stream_service_server::StreamServiceServer;
 use rustls_pki_types::CertificateDer;
 use std::path::PathBuf;
@@ -372,6 +371,7 @@ pub async fn run(
             fps,
             quality,
             approver: Arc::new(crate::approval::ZenityApprover),
+            phone_stream: None,
             shutdown: None,
         },
     )
@@ -390,6 +390,9 @@ pub struct ServeOptions {
     /// Who answers "device X wants to pair". A dialog on a desktop, a
     /// notification on a phone.
     pub approver: Arc<dyn crate::approval::Approver>,
+    /// Frames of a screen something else encodes (ADR 0019). When set, the
+    /// same server also answers `StreamService`, behind the same auth.
+    pub phone_stream: Option<Arc<crate::phone_stream::FrameHub>>,
     /// When this fires the server stops and its background tasks are aborted.
     /// `None` serves until the process exits.
     pub shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -411,6 +414,7 @@ pub async fn serve_storage<S: crate::storage::Storage + 'static>(
         fps,
         quality,
         approver,
+        phone_stream,
         shutdown,
     } = opts;
     // rustls needs a process-wide crypto provider before any TLS use. Installing
@@ -549,10 +553,19 @@ pub async fn serve_storage<S: crate::storage::Storage + 'static>(
 
         router.add_service(StreamServiceServer::with_interceptor(
             stream_svc,
-            interceptor,
+            interceptor.clone(),
         ))
     } else {
         router
+    };
+
+    // A screen that something else encodes (ADR 0019): same port, same auth.
+    let router = match phone_stream {
+        Some(hub) => router.add_service(StreamServiceServer::with_interceptor(
+            crate::phone_stream::PhoneStreamService::new(hub),
+            interceptor.clone(),
+        )),
+        None => router,
     };
 
     // Streaming needs PipeWire/ffmpeg, which do not exist on Android (ADR 0017).

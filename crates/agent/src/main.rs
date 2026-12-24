@@ -7,6 +7,9 @@ mod host;
 mod local_fs;
 mod pair_link;
 mod pairing;
+// Only the Android host feeds the hub (ADR 0019); the desktop binary just links the service.
+#[allow(dead_code)]
+mod phone_stream;
 // Only the library uses the SAF backend; the binary compiles it for the shared tests.
 #[allow(dead_code)]
 mod saf_backend;

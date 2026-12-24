@@ -36,6 +36,18 @@ object NativeHost {
 
     /** Stops the host started by [start] and waits for it. Safe to call when it is not running. */
     external fun stop()
+
+    /**
+     * The screen capture started or ended (ADR 0019). While it is on, a paired viewer that connects
+     * to the host gets the frames pushed below; when it ends every viewer's stream finishes.
+     */
+    external fun setSharing(on: Boolean)
+
+    /** The encoder's codec config (SPS/PPS, Annex-B), sent along with each keyframe. */
+    external fun pushConfig(config: ByteArray)
+
+    /** One encoded H.264 frame in Annex-B form. Ignored unless [setSharing] is on. */
+    external fun pushFrame(data: ByteArray, keyframe: Boolean, width: Int, height: Int, timestampMs: Long)
 }
 
 /**
