@@ -7,7 +7,10 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Button
+import android.provider.Settings
+import android.widget.CompoundButton
 import android.widget.LinearLayout
+import android.widget.Switch
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -24,6 +27,10 @@ class HostActivity : AppCompatActivity() {
     private lateinit var toggle: Button
     private lateinit var screen: Button
     private lateinit var screenState: TextView
+    private lateinit var control: Switch
+    private lateinit var accessibility: TextView
+    private lateinit var openAccessibility: Button
+    private var rendering = false
 
     private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -59,6 +66,17 @@ class HostActivity : AppCompatActivity() {
         toggle = Button(this).apply { setOnClickListener { onToggle() } }
         screenState = TextView(this).apply { textSize = 14f; setPadding(0, pad, 0, pad / 2) }
         screen = Button(this).apply { setOnClickListener { onScreenToggle() } }
+        control = Switch(this).apply {
+            text = "Allow viewers to control this device"
+            setOnCheckedChangeListener { _: CompoundButton, on: Boolean ->
+                if (!rendering) ScreenShareState.setControl(on)
+            }
+        }
+        accessibility = TextView(this).apply { textSize = 13f; setPadding(0, pad / 2, 0, pad / 2) }
+        openAccessibility = Button(this).apply {
+            text = "Open accessibility settings"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
         setContentView(
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -73,6 +91,9 @@ class HostActivity : AppCompatActivity() {
                 addView(toggle)
                 addView(screenState)
                 addView(screen)
+                addView(control)
+                addView(accessibility)
+                addView(openAccessibility)
             },
         )
         if (!PairingPrompt.canNotify(this)) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -112,7 +133,22 @@ class HostActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // The person may have just enabled the service in system settings.
+        render(HostState.status)
+    }
+
     private fun render(status: HostState.Status) {
+        rendering = true
+        try {
+            renderInner(status)
+        } finally {
+            rendering = false
+        }
+    }
+
+    private fun renderInner(status: HostState.Status) {
         val tree: Uri? = HostPrefs.tree(this)
         folder.text = tree?.let { "Folder: ${it.lastPathSegment}" } ?: "No folder chosen"
         state.text = when (status) {
@@ -139,5 +175,16 @@ class HostActivity : AppCompatActivity() {
         }
         screen.text = if (sharing is ScreenShareState.Status.Sharing) "Stop showing screen" else "Show this screen"
         screen.isEnabled = sharing is ScreenShareState.Status.Sharing || status is HostState.Status.Running
+
+        // Control needs both this switch and the accessibility service (ADR 0020).
+        val isSharing = sharing is ScreenShareState.Status.Sharing
+        control.isEnabled = isSharing
+        control.isChecked = isSharing && ScreenShareState.control
+        val serviceOn = ControlService.instance != null
+        accessibility.text = when {
+            serviceOn -> "Accessibility service: on. Control works while the switch above is on."
+            else -> "Accessibility service: off. Turn on \"Nexus\" in Accessibility settings to let a paired computer tap and type. Android requires you to do this yourself."
+        }
+        openAccessibility.isEnabled = !serviceOn
     }
 }

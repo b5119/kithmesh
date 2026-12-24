@@ -8,4 +8,6 @@ pub mod encode;
 pub mod host;
 pub mod inject;
 #[cfg(feature = "display")]
+pub mod keymap;
+#[cfg(feature = "display")]
 pub mod viewer;

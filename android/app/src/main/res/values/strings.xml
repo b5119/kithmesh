@@ -26,4 +26,5 @@
     <string name="show_controls">Show or hide controls</string>
     <string name="status_online">Online</string>
     <string name="status_offline">Not found on this network</string>
+    <string name="control_service_description">Lets a paired computer tap, swipe and type on this device while you are showing its screen and have allowed control in Kithmesh. It does nothing otherwise, and it reads nothing except the text field being typed into.</string>
 </resources>

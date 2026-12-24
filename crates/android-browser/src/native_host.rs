@@ -523,3 +523,45 @@ pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_pushFrame<'l>(
     })
     .resolve::<ThrowRuntimeExAndDefault>();
 }
+
+/// `NativeHost.setControl(allowed)`: the owner allows (or stops allowing) viewers to control the device.
+#[no_mangle]
+pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_setControl<'l>(
+    _env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    allowed: jni::sys::jboolean,
+) {
+    hub().set_control(allowed);
+}
+
+/// `NativeHost.nextInput(timeoutMs): LongArray?`: waits for a viewer's input event and returns
+/// `[type, keyCode, x, y, button, action, scrollDelta]`, or null on timeout.
+#[no_mangle]
+pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_nextInput<'l>(
+    mut env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    timeout_ms: jni::sys::jlong,
+) -> jni::objects::JLongArray<'l> {
+    env.with_env(|env| -> jni::errors::Result<jni::objects::JLongArray<'l>> {
+        let wait = Duration::from_millis(timeout_ms.max(0) as u64);
+        let Some(ev) = hub().next_input(wait) else {
+            return Ok(jni::objects::JLongArray::null());
+        };
+        let out = jni::objects::JLongArray::new(env, 7)?;
+        out.set_region(
+            env,
+            0,
+            &[
+                ev.event_type as i64,
+                ev.key_code as i64,
+                ev.x as i64,
+                ev.y as i64,
+                ev.button as i64,
+                ev.action as i64,
+                ev.scroll_delta as i64,
+            ],
+        )?;
+        Ok(out)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}

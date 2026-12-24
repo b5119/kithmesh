@@ -34,6 +34,7 @@ class ScreenShareService : Service() {
     private var display: VirtualDisplay? = null
     private var encoder: MediaCodec? = null
     private var drain: Thread? = null
+    private var pump: Thread? = null
     @Volatile private var running = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -96,8 +97,26 @@ class ScreenShareService : Service() {
 
         running = true
         NativeHost.setSharing(true)
+        ScreenShareState.setControl(false)
+        ScreenShareState.controlChanged = { refreshNotification() }
         ScreenShareState.set(ScreenShareState.Status.Sharing(w, h))
         drain = thread(name = "kithmesh-encode") { drainLoop(codec, w, h) }
+        pump = thread(name = "kithmesh-input") { inputLoop(w, h) }
+    }
+
+    /**
+     * Hands a viewer's input to the accessibility service. Rust drops it unless the owner has
+     * allowed control, so this loop is idle on a view-only share.
+     */
+    private fun inputLoop(encW: Int, encH: Int) {
+        val interpreter = InputInterpreter()
+        while (running) {
+            val ev = NativeHost.nextInput(200) ?: continue
+            val service = ControlService.instance ?: continue
+            val action = interpreter.interpret(ev) ?: continue
+            val real = resources.displayMetrics
+            service.perform(action, real.widthPixels.toFloat() / encW, real.heightPixels.toFloat() / encH)
+        }
     }
 
     private fun drainLoop(codec: MediaCodec, w: Int, h: Int) {
@@ -143,12 +162,15 @@ class ScreenShareService : Service() {
         runCatching { display?.release() }
         runCatching { projection?.stop() }
         runCatching { drain?.join(500) }
+        runCatching { pump?.join(500) }
+        ScreenShareState.setControl(false)
         runCatching { encoder?.stop() }
         runCatching { encoder?.release() }
         display = null
         projection = null
         encoder = null
         drain = null
+        pump = null
     }
 
     override fun onDestroy() {
@@ -158,6 +180,9 @@ class ScreenShareService : Service() {
         }
         super.onDestroy()
     }
+
+    private fun refreshNotification() =
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
 
     private fun notification(): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -173,7 +198,10 @@ class ScreenShareService : Service() {
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("Kithmesh is showing this screen")
-            .setContentText("Paired devices can watch it. Tap Stop to end.")
+            .setContentText(
+                if (ScreenShareState.control) "Paired devices can watch it AND control it. Tap Stop to end."
+                else "Paired devices can watch it. Tap Stop to end.",
+            )
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(0, "Stop", stop)
@@ -223,6 +251,19 @@ object ScreenShareState {
         private set
 
     @Volatile var listener: ((Status) -> Unit)? = null
+
+    /** Whether the owner has allowed viewers to control the device. Off at the start of every share. */
+    @Volatile var control: Boolean = false
+        private set
+
+    @Volatile var controlChanged: (() -> Unit)? = null
+
+    fun setControl(allowed: Boolean) {
+        if (control == allowed) return
+        control = allowed
+        NativeHost.setControl(allowed)
+        controlChanged?.invoke()
+    }
 
     fun set(s: Status) {
         status = s

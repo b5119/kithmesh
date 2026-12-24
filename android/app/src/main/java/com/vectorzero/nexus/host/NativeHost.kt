@@ -46,6 +46,18 @@ object NativeHost {
     /** The encoder's codec config (SPS/PPS, Annex-B), sent along with each keyframe. */
     external fun pushConfig(config: ByteArray)
 
+    /**
+     * The owner allows (or stops allowing) viewers to control the device (ADR 0020). Off by default
+     * and turned off again whenever a share starts or ends; viewer input is dropped while it is off.
+     */
+    external fun setControl(allowed: Boolean)
+
+    /**
+     * Waits up to [timeoutMs] for a viewer's input event and returns
+     * `[type, keyCode, x, y, button, action, scrollDelta]`, or null on timeout. Blocks the thread.
+     */
+    external fun nextInput(timeoutMs: Long): LongArray?
+
     /** One encoded H.264 frame in Annex-B form. Ignored unless [setSharing] is on. */
     external fun pushFrame(data: ByteArray, keyframe: Boolean, width: Int, height: Int, timestampMs: Long)
 }
