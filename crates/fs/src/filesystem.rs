@@ -196,6 +196,42 @@ type DirEntryRow = (u64, FileType, String);
 /// Bound on concurrently cached directory listings (abandoned `ls` runs).
 const DIR_CACHE_MAX: usize = 64;
 
+/// How much one fetch brings in, and how long it may serve later reads.
+const READ_AHEAD: u64 = 1024 * 1024;
+const READ_AHEAD_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Windows kept at once; a file being read sequentially needs only one.
+const READ_AHEAD_MAX_FILES: usize = 32;
+
+struct ReadWindow {
+    start: u64,
+    data: Vec<u8>,
+    /// The fetch asked for more than it got, so the file ends inside the window.
+    at_eof: bool,
+    fetched: std::time::Instant,
+}
+
+impl ReadWindow {
+    /// The bytes for `offset..offset+size`, if the window can answer for them.
+    fn slice(&self, offset: u64, size: usize) -> Option<&[u8]> {
+        if self.fetched.elapsed() > READ_AHEAD_TTL || offset < self.start {
+            return None;
+        }
+        let from = (offset - self.start) as usize;
+        let end = self.data.len();
+        if from >= end {
+            return if self.at_eof { Some(&[]) } else { None };
+        }
+        let to = from + size;
+        if to <= end {
+            Some(&self.data[from..to])
+        } else if self.at_eof {
+            Some(&self.data[from..end])
+        } else {
+            None
+        }
+    }
+}
+
 pub struct NexusFuse {
     client: RemoteFs,
     runtime: tokio::runtime::Handle,
@@ -208,6 +244,12 @@ pub struct NexusFuse {
     /// page cost O(n/p) RPCs of O(n) each). Filled at offset 0, dropped when the
     /// last page is served, capped at `DIR_CACHE_MAX` directories.
     dir_pages: Mutex<HashMap<u64, Vec<DirEntryRow>>>,
+    /// The last window fetched for each file being read. The kernel asks for
+    /// about 128 KiB at a time and every ask was a round trip to the host, which
+    /// on Wi-Fi capped a large read at a fraction of the link speed. Windows are
+    /// `READ_AHEAD` bytes, expire after `READ_AHEAD_TTL`, and are dropped on any
+    /// open, write, truncate or unlink of the file.
+    read_ahead: Mutex<HashMap<u64, ReadWindow>>,
     /// This client's device id — stamped into a file's clock on local writes.
     device_id: String,
     /// Per-file vector clocks this client knows about (path -> clock).
@@ -222,6 +264,7 @@ impl NexusFuse {
             inodes: Mutex::new(InodeTable::new()),
             write_buffers: Mutex::new(HashMap::new()),
             dir_pages: Mutex::new(HashMap::new()),
+            read_ahead: Mutex::new(HashMap::new()),
             device_id,
             client_clocks,
         }
@@ -573,10 +616,34 @@ impl Filesystem for NexusFuse {
             }
         };
 
+        if let Some(w) = self.read_ahead.lock().unwrap().get(&ino.0) {
+            if let Some(bytes) = w.slice(offset, size as usize) {
+                return reply.data(bytes);
+            }
+        }
+
         let client = self.client.clone();
+        let want = (size as u64).max(READ_AHEAD);
         let result = self
             .runtime
-            .block_on(client.read_range(&path, offset, size as u64));
+            .block_on(client.read_range(&path, offset, want));
+        let result = result.map(|data| {
+            let out = data[..data.len().min(size as usize)].to_vec();
+            let mut windows = self.read_ahead.lock().unwrap();
+            if windows.len() >= READ_AHEAD_MAX_FILES {
+                windows.clear();
+            }
+            windows.insert(
+                ino.0,
+                ReadWindow {
+                    start: offset,
+                    at_eof: (data.len() as u64) < want,
+                    data,
+                    fetched: std::time::Instant::now(),
+                },
+            );
+            out
+        });
 
         match result {
             Ok(data) => reply.data(&data),
@@ -588,6 +655,7 @@ impl Filesystem for NexusFuse {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        self.read_ahead.lock().unwrap().remove(&ino.0);
         // On a read-intent open, sync this client's clock for the file from the
         // host, so a later edit builds on the version we actually read instead
         // of being flagged a spurious conflict (ADR 0007). A write-only open
@@ -666,6 +734,7 @@ impl Filesystem for NexusFuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        self.read_ahead.lock().unwrap().remove(&ino.0);
         let path = {
             let mut table = self.inodes.lock().unwrap();
             match table.path_for_ino(ino.0) {
@@ -713,6 +782,7 @@ impl Filesystem for NexusFuse {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        self.read_ahead.lock().unwrap().remove(&ino.0);
         let path = {
             let mut table = self.inodes.lock().unwrap();
             match table.path_for_ino(ino.0) {
@@ -780,6 +850,7 @@ impl Filesystem for NexusFuse {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        self.read_ahead.lock().unwrap().remove(&ino.0);
         if let Some(p) = self.inodes.lock().unwrap().path_for_ino(ino.0) {
             let _ = self.flush_buffer(ino.0, &p);
         }
@@ -1235,5 +1306,52 @@ mod errno_tests {
         assert!(t.is_dir("/d"));
         t.forget_dir("/d");
         assert!(!t.is_dir("/d"));
+    }
+}
+
+#[cfg(test)]
+mod read_window_tests {
+    use super::*;
+
+    fn window(start: u64, len: usize, at_eof: bool) -> ReadWindow {
+        ReadWindow {
+            start,
+            data: (0..len).map(|i| (start as usize + i) as u8).collect(),
+            at_eof,
+            fetched: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn serves_a_read_inside_the_window() {
+        let w = window(100, 50, false);
+        assert_eq!(w.slice(110, 5).unwrap(), &[110, 111, 112, 113, 114]);
+    }
+
+    #[test]
+    fn a_read_past_a_full_window_must_be_fetched() {
+        let w = window(100, 50, false);
+        assert!(w.slice(140, 20).is_none());
+        assert!(w.slice(150, 1).is_none());
+    }
+
+    #[test]
+    fn a_read_before_the_window_must_be_fetched() {
+        assert!(window(100, 50, false).slice(99, 1).is_none());
+    }
+
+    #[test]
+    fn at_end_of_file_a_short_read_is_answered_without_a_fetch() {
+        let w = window(100, 50, true);
+        assert_eq!(w.slice(140, 20).unwrap().len(), 10);
+        assert_eq!(w.slice(150, 20).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn an_old_window_is_not_used() {
+        let mut w = window(0, 10, true);
+        w.fetched =
+            std::time::Instant::now() - READ_AHEAD_TTL - std::time::Duration::from_millis(10);
+        assert!(w.slice(0, 1).is_none());
     }
 }
