@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Supersedes the unfinished `saf_bridge` / `nexus-android-browser` scaffolding.
+Accepted. Supersedes the unfinished `saf_bridge` / `nexus-android-browser` scaffolding. Feature A (the Documents Provider) is built. Feature B (Android as a host) is built and was decided in [ADR 0018](0018-android-host-architecture.md), which settled the question left open in the Update below: a Rust core with a narrow Kotlin SAF callback.
 
 ## Context
 
@@ -65,7 +65,7 @@ local filesystem by `StorageHost`. `crates/android-browser` was re-added as a JN
 skeleton whose exports all return "not implemented"; it is a workspace member so CI
 compiles it. The gRPC server is now generic over `Storage` (`StorageService<S>`), and `Storage`
 has a streaming write and typed errors (`StorageError`) so status codes survive.
-The choice between a Kotlin service and a Rust bridge is still open.
+The choice between a Kotlin service and a Rust bridge was open at this point; ADR 0018 chose the Rust core.
 
 ## Alternatives considered
 
