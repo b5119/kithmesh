@@ -4,9 +4,13 @@ use crate::encode::EncodedFrame;
 
 /// Decoded raw BGRA frame ready for display.
 pub struct DecodedFrame {
+    /// BGRA pixels of a `width` x `height` canvas with the picture centred on it.
     pub data: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    /// The picture's own size before it was fitted to the canvas; 0 until a picture has decoded.
+    pub src_width: u32,
+    pub src_height: u32,
 }
 
 /// H.264 decoder backed by FFmpeg.
@@ -111,6 +115,8 @@ impl FfmpegDecoder {
                     data,
                     width: self.width,
                     height: self.height,
+                    src_width: src_w,
+                    src_height: src_h,
                 })
             }
             Err(Error::Other {
@@ -121,6 +127,8 @@ impl FfmpegDecoder {
                     data: vec![0u8; size],
                     width: self.width,
                     height: self.height,
+                    src_width: 0,
+                    src_height: 0,
                 })
             }
             Err(e) => anyhow::bail!("decode receive_frame: {e}"),
@@ -159,7 +167,27 @@ impl Decoder {
                 data: vec![0u8; size],
                 width: self.width,
                 height: self.height,
+                src_width: 0,
+                src_height: 0,
             })
+        }
+    }
+
+    /// Fit the picture into a canvas of this size from now on (the window was resized).
+    pub fn set_target(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.max(2), height.max(2));
+        #[cfg(feature = "ffmpeg")]
+        {
+            if (self.inner.width, self.inner.height) != (width, height) {
+                self.inner.width = width;
+                self.inner.height = height;
+                self.inner.scaler_key = None; // the output size changed, so rebuild the scaler
+            }
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            self.width = width;
+            self.height = height;
         }
     }
 }

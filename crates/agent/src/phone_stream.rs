@@ -7,10 +7,14 @@
 //! host already speaks, so `nexus-viewer` and the Android viewer work unchanged.
 //!
 //! Nothing here needs ffmpeg or PipeWire, so it builds and is tested on every
-//! target. Viewers are view-only: input events are read and ignored.
+//! target. Input from viewers is queued for the phone only while the owner has
+//! allowed control (ADR 0020); otherwise it is dropped.
 
+use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use nexus_proto::stream::v1::{stream_service_server::StreamService, InputEvent, VideoFrame};
 use tokio::sync::broadcast;
@@ -23,6 +27,9 @@ const LIVE_QUEUE_FRAMES: usize = 64;
 /// 60; if the encoder stops sending keyframes the cache is dropped rather than
 /// grown, and a joining viewer waits for the next one.
 const MAX_CACHED_FRAMES: usize = 300;
+/// Input events waiting for the phone; past this the oldest are dropped, so a
+/// stalled phone never grows memory and the newest intent wins.
+const MAX_QUEUED_INPUT: usize = 256;
 
 #[derive(Clone)]
 enum Event {
@@ -51,6 +58,11 @@ pub struct Subscription {
 pub struct FrameHub {
     state: Mutex<State>,
     tx: broadcast::Sender<Event>,
+    /// Whether the owner has allowed viewers to control the device (ADR 0020).
+    /// Off unless switched on; input is dropped while off.
+    control: AtomicBool,
+    input: Mutex<VecDeque<InputEvent>>,
+    input_ready: Condvar,
 }
 
 impl Default for FrameHub {
@@ -65,6 +77,9 @@ impl FrameHub {
         Self {
             state: Mutex::new(State::default()),
             tx,
+            control: AtomicBool::new(false),
+            input: Mutex::new(VecDeque::new()),
+            input_ready: Condvar::new(),
         }
     }
 
@@ -76,11 +91,50 @@ impl FrameHub {
             return;
         }
         s.sharing = on;
+        // Control never outlives, or carries over to, a share: the owner turns it
+        // on again each time.
+        self.set_control(false);
         if !on {
             s.gop.clear();
             s.config.clear();
             let _ = self.tx.send(Event::Stop);
         }
+    }
+
+    /// Allow (or stop allowing) viewers to control the device. Turning it off
+    /// also discards anything queued.
+    pub fn set_control(&self, allowed: bool) {
+        self.control.store(allowed, Ordering::SeqCst);
+        if !allowed {
+            self.input.lock().unwrap().clear();
+        }
+    }
+
+    pub fn control_allowed(&self) -> bool {
+        self.control.load(Ordering::SeqCst)
+    }
+
+    /// A viewer's input. Dropped unless sharing and control are both on.
+    pub fn push_input(&self, ev: InputEvent) {
+        if !self.control_allowed() || !self.is_sharing() {
+            return;
+        }
+        let mut q = self.input.lock().unwrap();
+        if q.len() >= MAX_QUEUED_INPUT {
+            q.pop_front();
+        }
+        q.push_back(ev);
+        self.input_ready.notify_one();
+    }
+
+    /// The next event for the phone, waiting up to `timeout`. Blocks the calling
+    /// thread, so it belongs on a dedicated one.
+    pub fn next_input(&self, timeout: Duration) -> Option<InputEvent> {
+        let mut q = self.input.lock().unwrap();
+        if q.is_empty() {
+            q = self.input_ready.wait_timeout(q, timeout).unwrap().0;
+        }
+        q.pop_front()
     }
 
     pub fn is_sharing(&self) -> bool {
@@ -188,9 +242,15 @@ impl StreamService for PhoneStreamService {
                 "the phone is not sharing its screen",
             ));
         };
-        // View-only: read and drop input so the client's send side never blocks.
+        // Input goes to the phone only while the owner allows control; otherwise it
+        // is read and dropped so the client's send side never blocks.
         let mut input = request.into_inner();
-        tokio::spawn(async move { while let Ok(Some(_)) = input.message().await {} });
+        let hub = self.hub.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(ev)) = input.message().await {
+                hub.push_input(ev);
+            }
+        });
 
         let out = async_stream::stream! {
             let backlog = std::mem::take(&mut sub.backlog);
@@ -274,6 +334,52 @@ mod tests {
         let mut waiting = false;
         let f = sub.next(&mut waiting).await.unwrap();
         assert!(f.keyframe, "a lagging viewer must not be handed a delta");
+    }
+
+    fn key(code: u32) -> InputEvent {
+        InputEvent {
+            key_code: code,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn input_is_dropped_until_control_is_allowed() {
+        let h = hub();
+        h.push_input(key(1));
+        assert!(h.next_input(Duration::from_millis(5)).is_none());
+        h.set_control(true);
+        h.push_input(key(2));
+        assert_eq!(h.next_input(Duration::from_millis(5)).unwrap().key_code, 2);
+    }
+
+    #[test]
+    fn turning_control_off_discards_what_was_queued() {
+        let h = hub();
+        h.set_control(true);
+        h.push_input(key(1));
+        h.set_control(false);
+        h.set_control(true);
+        assert!(h.next_input(Duration::from_millis(5)).is_none());
+    }
+
+    #[test]
+    fn control_does_not_carry_over_to_a_new_share() {
+        let h = hub();
+        h.set_control(true);
+        h.set_sharing(false);
+        h.set_sharing(true);
+        assert!(!h.control_allowed());
+    }
+
+    #[test]
+    fn the_input_queue_is_bounded_and_keeps_the_newest() {
+        let h = hub();
+        h.set_control(true);
+        for i in 0..(MAX_QUEUED_INPUT as u32 + 10) {
+            h.push_input(key(i));
+        }
+        assert_eq!(h.next_input(Duration::from_millis(5)).unwrap().key_code, 10);
     }
 
     #[tokio::test]

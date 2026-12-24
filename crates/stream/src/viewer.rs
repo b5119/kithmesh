@@ -70,21 +70,33 @@ impl StreamViewer {
 
         tracing::info!("viewer event loop started");
 
-        while let Some(vf) = response_stream.message().await? {
-            let encoded = EncodedFrame {
-                data: vf.data,
-                width: vf.width,
-                height: vf.height,
-                keyframe: vf.keyframe,
-                timestamp_ms: vf.timestamp_ms,
-            };
+        // Input is read on its own timer, not when a video frame arrives: a still screen sends
+        // few frames and a click should not wait for the next one.
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            let decoded = {
-                let mut decoder = self.decoder.lock().await;
-                decoder.decode(&encoded)?
-            };
-
-            self.display.render(decoded)?;
+        loop {
+            tokio::select! {
+                msg = response_stream.message() => {
+                    let Some(vf) = msg? else { break };
+                    let encoded = EncodedFrame {
+                        data: vf.data,
+                        width: vf.width,
+                        height: vf.height,
+                        keyframe: vf.keyframe,
+                        timestamp_ms: vf.timestamp_ms,
+                    };
+                    let decoded = {
+                        let mut decoder = self.decoder.lock().await;
+                        // Fit the picture to the window as it is now.
+                        let (w, h) = self.display.target_size();
+                        decoder.set_target(w, h);
+                        decoder.decode(&encoded)?
+                    };
+                    self.display.render(decoded)?;
+                }
+                _ = tick.tick() => {}
+            }
 
             while let Some(ev) = self.display.poll_input() {
                 if input_tx.send(ev).await.is_err() {
