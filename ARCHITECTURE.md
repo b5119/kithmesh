@@ -66,11 +66,22 @@ Read these before changing the area they cover.
 | [0005](docs/adr/0005-vector-clock-conflict-detection.md) | Vector-clock conflict detection (keep-both) |
 | [0006](docs/adr/0006-fuse-read-write-mount.md) | Read-write FUSE mount (whole-file write-back) |
 | [0007](docs/adr/0007-read-open-clock-sync.md) | Sync clocks on read-intent open |
+| [0008](docs/adr/0008-delete-vs-edit-conflicts.md) | Delete-vs-edit conflicts (tombstones) |
+| [0009](docs/adr/0009-rename-move-support.md) | Rename / move support |
+| [0010](docs/adr/0010-streaming-writes.md) | Streaming writes for large files |
+| [0011](docs/adr/0011-clock-tombstone-gc.md) | Clock and tombstone garbage collection |
+| [0012](docs/adr/0012-app-cooperative-migration-sdk.md) | App-cooperative migration SDK |
+| [0013](docs/adr/0013-device-pairing-protocol.md) | Device pairing (one-time code) |
+| [0014](docs/adr/0014-screen-streaming-and-remote-control.md) | Screen streaming and remote control |
+| [0015](docs/adr/0015-mdns-device-discovery.md) | mDNS device discovery |
+| [0016](docs/adr/0016-directory-level-conflict-detection.md) | Directory-level conflict detection |
+| [0017](docs/adr/0017-layer-2-android-file-access.md) | Android file access: Documents Provider, host behind `Storage` |
+| [0018](docs/adr/0018-android-host-architecture.md) | Android as a host: Rust core, narrow Kotlin SAF callback |
 
 ## Status & security posture
 
 Milestone 1 (read-write phone→Dell mount with conflict detection) works. The
 data plane is authenticated + encrypted but **LAN-trust only** — it is *not*
-hardened for hostile networks (no pairing UX, no revocation, token stored in
-plaintext; see ADR 0004). Don't deploy it as production-secure. See the README
+hardened for hostile networks (pairing exists, by code or by approval, but there is no
+revocation and the token is stored in plaintext; see ADR 0004, 0013). Don't deploy it as production-secure. See the README
 Status checklist for what's done vs. open, and `CONTRIBUTING.md` to build.

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Resolves the open question left in the "Update" section of ADR 0017.
+Accepted and implemented. Resolves the open question left in the "Update" section of ADR 0017. See the closing update for what shipped and what remains.
 
 ## Context
 
@@ -201,3 +201,14 @@ Still open: a foreground service and folder picker to start it without a test;
 the approval prompt as a notification; GC for SAF trees (the loop still walks a
 local directory, so it is not started on Android); network behaviour on real
 Wi-Fi (the tests connect over loopback); and a laptop mounting the tablet.
+
+## Update: shipped, and what a real network showed
+
+The foreground service, folder picker and Pair / Deny notification are in (#86). A laptop pairs with the tablet by approval (`nexus-mount pair --approval`, #88), mounts it, and can create and remove directories (#87). Clock and tombstone GC runs on the host (#93).
+
+Run over Wi-Fi with no `adb forward`, it found two problems that loopback had hidden:
+
+- **Discovery.** The tablet's mDNS announcement carried only IPv6 link-local addresses, so a client picked an address it could not dial. Clients now also listen for the UDP beacon (port 50054), whose source address always works, and skip link-local addresses (#94).
+- **Throughput.** A 20 MB read took 21 s on a link that moves 7 MB/s. Each 64 KB chunk re-walked the SAF path, and the mount made one round trip per 128 KB. The bridge now caches a resolved file for 2 s and the mount reads 1 MiB windows ahead; the same copy takes about 5 s (#96).
+
+Still open: third-party providers (SD card, USB, Drive) are untested; a newly paired device is trusted only after a host restart (#91); the app lists its own host among paired hosts (#92).

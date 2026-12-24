@@ -18,10 +18,10 @@ Architecture overview: [ARCHITECTURE.md](ARCHITECTURE.md). Decisions: [docs/adr/
 
 | Layer | What | State |
 |---|---|---|
-| 0 | File mesh: host agent + read-write FUSE mount, vector-clock conflict detection | **Working** (Linux↔Linux; Android host verified manually via `adb shell`) |
-| 0 | Pairing (6-digit code), mDNS discovery, TLS + token auth | **Working** — LAN-trust only, see [Security](#security-note) |
+| 0 | File mesh: host agent + read-write FUSE mount, vector-clock conflict detection | **Working** (Linux↔Linux, and a laptop mounting an Android tablet over Wi-Fi) |
+| 0 | Pairing (6-digit code, or approval on an Android host), mDNS + beacon discovery, TLS + token auth | **Working** — LAN-trust only, see [Security](#security-note) |
 | 1 | Screen streaming + remote control (Linux host → Android / Linux viewer) | **Core working**; polish items open |
-| 2 | Android file access (file picker on the tablet, then Android as a host) | **File picker built** (read-only); Android-as-host has its `Storage` trait, Android side not built |
+| 2 | Android file access (file picker on the tablet; Android as a host) | **Both built.** The picker is read-only. The Android host shares one chosen folder through a foreground service; a laptop pairs, mounts and edits it over Wi-Fi. Third-party providers (SD card, USB, Drive) untested |
 | 3 | Cross-device sync, AI features | Future, nothing started |
 | 4 | App-cooperative migration SDK (`nexus-migrate`) | **Crate implemented** (ADR 0012); not yet wired into an app |
 
@@ -40,7 +40,9 @@ a **client** mounts it via FUSE (Linux/macOS only — Android cannot be a FUSE c
 - [x] **Data-plane auth + TLS**: shared-secret token over a self-signed cert (ADR 0004).
 - [x] **Device pairing**: one-time 6-digit code, 60 s expiry, constant-time compare, per-code attempt cap and per-IP rate limiting (ADR 0013).
 - [x] **mDNS discovery** (`_nexus._tcp`): `nexus-agent discover`, `nexus-mount mount --discover` (ADR 0015).
-- [x] Android **host** role proven on real hardware (TECNO KL4, Android 14): phone served files, Dell mounted them via FUSE, byte-exact including a chunk-boundary read. *This ran as the `adb shell` user, which bypasses scoped storage; a packaged app needs SAF (Layer 2).*
+- [x] Android **host** role proven on real hardware: first as the `adb shell` user (TECNO KL4), then as a packaged app through SAF (see Layer 2: feature B).
+- [x] **Approval pairing** for an Android host (ADR 0017's follow-up, issue #88): the client prints a 4-digit code, the host shows the same code in a Pair / Deny notification.
+- [x] **Discovery on a real network**: a host that mDNS announces without a dialable address is found by its UDP beacon (port 50054).
 - [ ] macOS client (macFUSE) build and mount is unverified (issue #9).
 - [ ] Concurrent rename-vs-edit semantics (issue #26).
 - [ ] TLS-layer rejection of unknown client certs — `custom_tls.rs` exists but is not wired because `tonic` keeps `tls_acceptor()` crate-private (issue #41, #15).
@@ -98,17 +100,19 @@ Document ids are `<hostId>:<path>` (`[DocId]`). Reads use `StorageManager.openPr
 - **Read-only for now**: write modes deferred to a later ADR.
 - **LAN-trust only**: same as the rest of Nexus — not hardened for hostile networks.
 
-## Layer 2: Android file access — Feature B foundation
+## Layer 2: Android file access — feature B (Android as a host)
 
-Feature B: "the Dell mounts the phone's storage" (Android as host, serving files through SAF so a Linux laptop can FUSE-mount them).
+Feature B: "the laptop mounts the phone's storage". [ADR 0018](docs/adr/0018-android-host-architecture.md) records the design: the gRPC server, TLS, auth, discovery and conflict logic stay in Rust (`crates/android-browser`, loaded over JNI), and Kotlin does only the Storage Access Framework calls (`SafIoBridge`).
 
-**Progress: `Storage` trait and local-filesystem implementation done. Nothing runs on Android through SAF yet.**
+**Progress: built and verified on a real tablet (IN-101, Android 14) over Wi-Fi.**
 
-- **`crates/agent/src/storage.rs`**: the `Storage` trait (`list_dir`, `stat`, `read_file`, `write_file`, `mkdir_file`, `delete_file`, `rename_file`) using plain Rust types.
-- **`crates/agent/src/storage_host.rs`**: `StorageHost`, which implements it through the same `FileServiceImpl` handlers the gRPC server uses, with tests. The gRPC server now goes through the trait (`storage_service.rs`), so another backend can sit behind the same wire protocol.
-- **`crates/android-browser/`**: JNI bridge skeleton. It compiles, but every export returns "not implemented" and no Kotlin class calls it.
+- **Layers.** `Backend` (`LocalFs` on a desktop, `SafBackend` on Android) → `Synced` (conflict rules, shared by both) → `StorageService` (gRPC).
+- **App.** *Share this device* in the app: pick a folder (a persistent SAF grant), start a foreground service, approve each new device from a Pair / Deny notification. Nothing outside the chosen folder is shared.
+- **Verified by hand, no `adb forward`:** pair by approval, find the tablet by beacon, mount, byte-identical 20 MB transfers both ways, directory create/move/remove, an edit made on the tablet appearing on the laptop. 14 instrumented tests run on the device.
+- **Maintenance.** Clock and tombstone GC runs on the Android host (ADR 0011).
+- **Throughput.** A 20 MB download takes about 5 s over Wi-Fi (about 4 MB/s on a link that does 7 MB/s).
 
-**Remaining**: write the SAF-backed implementation and its JNI bridge (or a Kotlin foreground service, per ADR 0017), and verify end-to-end on a device.
+**Not done:** providers other than the primary storage volume (SD card, USB, Drive; step 4 of the plan), live trust of a newly paired device without a host restart (#91), the app listing its own host as a paired host (#92), and streaming the *phone's* screen to the laptop (not started; ADR 0014 covers only the other direction).
 
 **Done in the Phase 0 cleanup**
 
@@ -122,7 +126,7 @@ Feature B: "the Dell mounts the phone's storage" (Android as host, serving files
 - [x] Kotlin `NexusDocumentsProvider`, read-only (`ListDir`, `Stat`, `ReadFile`)
 - [ ] Writes and conflict handling from the picker
 - [x] `Storage` trait with a local-filesystem implementation
-- [ ] Android host implementation (feature B)
+- [x] Android host implementation (feature B)
 
 ## Workspace layout
 
@@ -135,7 +139,7 @@ crates/
 ├── stream/          screen capture, H.264 encode/decode, uinput injection, nexus-viewer
 └── migrate/         nexus-migrate — app-cooperative state migration SDK (+ Kotlin binding)
 android/             Kotlin viewer app (minSdk 26, compileSdk 35)
-docs/adr/            ADRs 0001–0017
+docs/adr/            ADRs 0001–0018
 ```
 
 ## Quickstart (Linux)
@@ -165,8 +169,7 @@ and you tap Pair after checking they match:
 ./target/debug/nexus-mount pair --host 192.168.1.60 --approval --display-name "laptop"
 ```
 
-A host trusts a newly paired device's certificate only after it restarts; until then the
-paired client falls back to the host's token, which pairing hands over.
+A host that already enforces mutual TLS trusts a newly paired device's certificate only after it restarts (issue #91); until then the paired client falls back to the host's token, which pairing hands over.
 
 **2. Serve and mount.** First run generates `agent.json` (device id + auth token) and
 `cert.pem`/`key.pem` under `~/.config/nexus/` (or `$NEXUS_CONFIG_DIR`).
@@ -204,7 +207,7 @@ and [ADR 0006](docs/adr/0006-fuse-read-write-mount.md).
 ## Android
 
 - **Viewer app** (`android/`): works today for Layer 1; build with Android Studio or `./gradlew assembleDebug`.
-- **Agent as an Android host**: `cargo ndk -t arm64-v8a build --release -p nexus-agent` works again (streaming is excluded on Android). Packaging it in an app still needs the storage work in Layer 2 (SAF), see [ADR 0017](docs/adr/0017-layer-2-android-file-access.md).
+- **Android as a host**: the same app has a *Share this device* screen (foreground service plus folder picker). It runs the Rust host in-process over JNI; see Layer 2 above and [ADR 0018](docs/adr/0018-android-host-architecture.md). Build with `./gradlew installDebug` (the Gradle build compiles the Rust library with `cargo-ndk`).
 
 ## Security note
 

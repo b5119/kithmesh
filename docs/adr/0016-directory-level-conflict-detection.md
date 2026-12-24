@@ -53,9 +53,9 @@ This follows the same "edit wins" semantics as delete-vs-edit on files (ADR 0008
 
 ### 4. Deletion of Non-Empty Directory
 
-**Decision:** Deleting a directory that still contains files succeeds — the files become orphaned. The GC system (ADR 0011) will clean up orphaned clock entries on the next sweep.
+**Decision (revised):** A directory is deleted only when it is empty. Deleting one that still holds entries fails with `StorageError::NotEmpty`, which is gRPC `FAILED_PRECONDITION` with a message starting "directory not empty", and the FUSE mount maps to `ENOTEMPTY`. A client removes a tree from the bottom up, as `rm -r` does.
 
-This is consistent with the existing file-level semantics where deleting a file only tombstones the clock entry, not the data itself.
+*Original decision (superseded):* deleting a non-empty directory succeeded and orphaned the files for GC to clean up. That could silently lose data on the host and could not be the same on a SAF backend, so the rule was tightened with `rmdir` support on the mount (#87).
 
 ### 5. Concurrent Trees and Directory Rename
 
