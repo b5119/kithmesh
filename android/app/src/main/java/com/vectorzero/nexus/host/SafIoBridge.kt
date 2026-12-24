@@ -28,6 +28,9 @@ import java.io.IOException
  */
 class SafIoBridge(private val tree: DocTree) {
 
+    /** path to (document id, when it was resolved); see [openRead]. */
+    private val readCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+
     fun list(path: String): Array<String> = reply {
         val dir = resolve(path) ?: throw FileNotFoundException(path)
         if (!dir.isDir) throw IOException("not a directory: $path")
@@ -42,13 +45,29 @@ class SafIoBridge(private val tree: DocTree) {
     }
 
     fun openRead(path: String): Array<String> = reply {
+        // A large file is read as many small ranges, each one an open. Walking
+        // the path lists every directory on it through the content resolver,
+        // which dominated transfer time, so a resolved file is remembered for a
+        // moment. If the remembered id has gone stale, resolve again.
+        val now = System.nanoTime()
+        val hit = readCache[path]?.takeIf { now - it.second < READ_CACHE_NANOS }?.first
+        if (hit != null) {
+            try {
+                return@reply listOf(OK, tree.openFd(hit, "r").toString())
+            } catch (_: Exception) {
+                readCache.remove(path)
+            }
+        }
         val e = resolve(path) ?: throw FileNotFoundException(path)
         if (e.isDir) throw IOException("is a directory: $path")
-        listOf(OK, tree.openFd(e.id, "r").toString())
+        val fd = tree.openFd(e.id, "r")
+        readCache[path] = e.id to now
+        listOf(OK, fd.toString())
     }
 
     /** Creates the file if missing and truncates it if present. */
     fun openWrite(path: String): Array<String> = reply {
+        readCache.clear()
         val (parentPath, name) = split(path)
         val existing = resolve(path)
         val id = when {
@@ -64,6 +83,7 @@ class SafIoBridge(private val tree: DocTree) {
 
     /** Fails if something is already there, like `mkdir(2)`. */
     fun mkdir(path: String): Array<String> = reply {
+        readCache.clear()
         val (parentPath, name) = split(path)
         val parent = parentDir(parentPath)
         if (find(parent.id, name) != null) throw IOException("already exists: $path")
@@ -73,6 +93,7 @@ class SafIoBridge(private val tree: DocTree) {
 
     /** Deletes a file or an empty directory. */
     fun delete(path: String): Array<String> = reply {
+        readCache.clear()
         val e = resolve(path) ?: throw FileNotFoundException(path)
         if (path.isEmpty()) throw IOException("cannot delete the granted root")
         if (e.isDir && tree.children(e.id).isNotEmpty()) throw IOException("directory not empty: $path")
@@ -86,6 +107,7 @@ class SafIoBridge(private val tree: DocTree) {
      * no atomic replace, so a failure part-way can leave the target deleted.
      */
     fun rename(oldPath: String, newPath: String): Array<String> = reply {
+        readCache.clear()
         val src = resolve(oldPath) ?: throw FileNotFoundException(oldPath)
         if (oldPath.isEmpty()) throw IOException("cannot rename the granted root")
         val (oldParentPath, _) = split(oldPath)
@@ -160,5 +182,6 @@ class SafIoBridge(private val tree: DocTree) {
         const val DENIED = "denied"
         const val UNSUPPORTED = "unsupported"
         const val IO = "io"
+        private const val READ_CACHE_NANOS = 2_000_000_000L
     }
 }

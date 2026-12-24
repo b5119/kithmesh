@@ -24,7 +24,7 @@ use crate::storage::{
 };
 
 /// Same chunk size the file host has always used for reads.
-const CHUNK_SIZE: u64 = 64 * 1024;
+const CHUNK_SIZE: u64 = 256 * 1024;
 
 pub struct StorageService<S> {
     storage: std::sync::Arc<S>,
