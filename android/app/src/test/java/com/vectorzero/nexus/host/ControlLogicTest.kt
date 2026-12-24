@@ -118,4 +118,26 @@ class ControlLogicTest {
         assertTrue(x > 5f && y < 1919f * 0.94f)
         assertEquals(600f to 960f, SafeArea.clamp(600f, 960f, 1199f, 1919f))
     }
+
+    @Test
+    fun fastTypingBuildsOnWhatWasJustSetNotOnAStaleRead() {
+        var t = 0L
+        val typing = TypingState { t }
+        // The field still reports "" for every key because it has not caught up.
+        var text = typing.apply("f", "") { it + "w" }
+        t += 30; text = typing.apply("f", "") { it + "i" }
+        t += 30; text = typing.apply("f", "") { it + "f" }
+        t += 30; text = typing.apply("f", "") { it + "i" }
+        assertEquals("wifi", text)
+    }
+
+    @Test
+    fun aDifferentFieldOrALongPauseReadsTheFieldAgain() {
+        var t = 0L
+        val typing = TypingState { t }
+        typing.apply("a", "") { it + "x" }
+        assertEquals("hello!", typing.apply("b", "hello") { it + "!" })
+        t += TypingState.TRUST_MS + 1
+        assertEquals("edited?", typing.apply("b", "edited") { it + "?" })
+    }
 }

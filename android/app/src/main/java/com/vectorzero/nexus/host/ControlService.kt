@@ -15,6 +15,8 @@ import android.view.accessibility.AccessibilityNodeInfo
  */
 class ControlService : AccessibilityService() {
 
+    private val typing = TypingState()
+
     override fun onServiceConnected() {
         instance = this
     }
@@ -63,8 +65,10 @@ class ControlService : AccessibilityService() {
         val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
         // A field showing only its hint reports the hint as text; that is not what is typed.
         val current = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+        val key = "${node.windowId}/${node.viewIdResourceName}/${node.className}"
+        val next = typing.apply(key, current, change)
         val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, change(current))
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next)
         }
         node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
