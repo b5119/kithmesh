@@ -244,6 +244,15 @@ static HOST: Mutex<Option<Running>> = Mutex::new(None);
 /// A server that fails after the startup window has nobody to return to.
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 
+/// Frames of the screen Kotlin captures (ADR 0019). One per process: the host is
+/// started and stopped around it, and the capture service pushes into it.
+fn hub() -> Arc<nexus_agent::phone_stream::FrameHub> {
+    static HUB: std::sync::OnceLock<Arc<nexus_agent::phone_stream::FrameHub>> =
+        std::sync::OnceLock::new();
+    HUB.get_or_init(|| Arc::new(nexus_agent::phone_stream::FrameHub::new()))
+        .clone()
+}
+
 /// The agent logs through `tracing`, which goes nowhere on Android unless
 /// something listens. Append it to `host.log` in the config dir, once per process.
 fn init_logging(config_dir: &Path) {
@@ -321,6 +330,7 @@ pub fn start_host(
         fps: 0,
         quality: String::new(),
         approver,
+        phone_stream: Some(hub()),
         shutdown: None,
     };
 
@@ -463,4 +473,53 @@ pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_stop<'l>(
     _this: JObject<'l>,
 ) {
     stop_host();
+}
+
+/// `NativeHost.setSharing(on)`: the screen capture started or ended.
+#[no_mangle]
+pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_setSharing<'l>(
+    _env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    on: jni::sys::jboolean,
+) {
+    hub().set_sharing(on);
+}
+
+/// `NativeHost.pushConfig(config)`: the encoder's SPS/PPS.
+#[no_mangle]
+pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_pushConfig<'l>(
+    mut env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    config: jni::objects::JByteArray<'l>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        hub().push_config(&env.convert_byte_array(&config)?);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// `NativeHost.pushFrame(data, keyframe, width, height, timestampMs)`: one encoded frame.
+#[no_mangle]
+pub extern "system" fn Java_com_vectorzero_nexus_host_NativeHost_pushFrame<'l>(
+    mut env: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    data: jni::objects::JByteArray<'l>,
+    keyframe: jni::sys::jboolean,
+    width: jni::sys::jint,
+    height: jni::sys::jint,
+    timestamp_ms: jni::sys::jlong,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let bytes = env.convert_byte_array(&data)?;
+        hub().push_frame(
+            &bytes,
+            keyframe,
+            width.max(0) as u32,
+            height.max(0) as u32,
+            timestamp_ms.max(0) as u64,
+        );
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
 }

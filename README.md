@@ -69,7 +69,8 @@ mouse input back.
 - [x] **Input injection** on the host through `uinput` (absolute touch, relative pointer, buttons, scroll, keyboard).
 - [x] **Bidirectional gRPC** `StreamService.RemoteControl`: `VideoFrame` out, `InputEvent` in.
 - [x] **Android viewer** (Kotlin, MediaCodec, Material 3): mDNS discover, manual IP, 6-digit pairing with TLS trust-on-first-use then certificate pinning; Touch mode and Pointer mode (tap = click, long-press = right click, two-finger scroll); keyboard forwarding as evdev keycodes; auto-rotate and Fit/Fill.
-- [x] **Linux viewer** (`nexus-viewer`, winit + pixels).
+- [x] **Linux viewer** (`nexus-viewer`, winit + pixels). Letterboxes a picture whose shape differs from the window, so a phone's portrait screen is not stretched.
+- [x] **Phone screen to laptop** ([ADR 0019](docs/adr/0019-phone-screen-streaming.md)): *Share this device* has a **Show this screen** button. After Android's own consent prompt, the app captures with `MediaProjection`, encodes with `MediaCodec`, and the Rust host serves it as `StreamService` on the same port and auth as the files. Verified on the tablet: the laptop decoded the live screen (820×1280, Baseline H.264) over the paired, authenticated channel; stopping ends the viewer's stream and a viewer that connects while nothing is shared is refused. **View-only**: controlling the phone needs an accessibility service and is a separate decision.
 - [x] End-to-end tested: tablet (IN-101, Android 14) ↔ Dell (Wayland/GNOME), 1920×1080 @ 30 fps stable.
 
 **Open**
@@ -191,7 +192,7 @@ ls ~/nexus-mount && echo "edited from the Dell" > ~/nexus-mount/some-file.txt   
 fusermount3 -u ~/nexus-mount
 ```
 
-**3. Stream the screen** (Linux viewer shown; the Android app does the same):
+**3. Stream the screen** (Linux viewer shown; the Android app does the same). To see an Android host's screen, start *Share this device*, tap **Show this screen**, then `nexus-viewer --host <tablet address>:50051 --trusted --host-id <its device id>`.
 
 ```bash
 ./target/debug/nexus-agent serve --enable-streaming --fps 30

@@ -59,6 +59,8 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    // The token a host handed over when pairing, used when --token is not given.
+    let mut stored_token: Option<String> = None;
     let (host_str, host_device_id, ca_pem, client_cert_pem, client_key_pem) = if args.discover {
         let (host, device_id, ca, cert, key) =
             resolve_via_mdns_viewer(args.host_id.as_deref(), args.discover_timeout).await?;
@@ -106,6 +108,13 @@ async fn main() -> Result<()> {
             .map(|c| c.to_string());
 
         // Load client identity cert+key for mTLS.
+        stored_token = hosts
+            .get(&device_id)
+            .and_then(|e| e.get("auth_token"))
+            .and_then(|t| t.as_str())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+
         let cfg_dir = config_dir()?;
         let client_cert = std::fs::read_to_string(cfg_dir.join("cert.pem"))
             .with_context(|| format!("reading cert.pem from {}", cfg_dir.display()))?;
@@ -133,7 +142,7 @@ async fn main() -> Result<()> {
     let mut viewer = StreamViewer::connect(
         &host_str,
         &host_device_id,
-        args.token.as_deref(),
+        args.token.as_deref().or(stored_token.as_deref()),
         ca_pem.as_deref(),
         client_cert_pem.as_deref(),
         client_key_pem.as_deref(),

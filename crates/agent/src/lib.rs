@@ -8,6 +8,7 @@ pub mod host;
 pub mod local_fs;
 pub mod pair_link;
 pub mod pairing;
+pub mod phone_stream;
 pub mod saf_backend;
 pub mod storage;
 pub mod storage_service;
