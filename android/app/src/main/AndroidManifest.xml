@@ -18,6 +18,8 @@
     <application
         android:allowBackup="false"
         android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.Nexus">
 
         <activity
@@ -37,6 +39,37 @@
             android:name=".StreamActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize" />
+
+        <!-- "Send to a computer", also offered in Android's Share sheet. -->
+        <activity
+            android:name=".transfer.SendActivity"
+            android:exported="true"
+            android:label="Nexus"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".transfer.TransferActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".transfer.RemoteBrowserActivity"
+            android:exported="false" />
+
+        <service
+            android:name=".transfer.TransferService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <activity
             android:name=".host.HostActivity"

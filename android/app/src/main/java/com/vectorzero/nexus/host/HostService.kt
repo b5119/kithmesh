@@ -46,6 +46,9 @@ class HostService : Service() {
             )
             if (result.startsWith("ok ")) {
                 val deviceId = result.split(' ').getOrElse(1) { "" }
+                // So the viewer's list of nearby computers can leave this device out.
+                getSharedPreferences("nexus_prefs", MODE_PRIVATE).edit()
+                    .putString(com.vectorzero.nexus.NearbyHosts.OWN_HOST_ID, deviceId).apply()
                 HostState.status = HostState.Status.Running(deviceId, HostPrefs.PORT)
                 notifyOngoing("Sharing a folder on port ${HostPrefs.PORT}")
             } else {

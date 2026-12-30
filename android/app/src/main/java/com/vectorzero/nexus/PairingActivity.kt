@@ -136,28 +136,15 @@ class PairingActivity : AppCompatActivity() {
         binding.statusText.text = "Contacting ${host.name}…"
         lifecycleScope.launch {
             try {
-                val deviceName = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
-                val resp = GrpcClient.pairByApproval(
-                    host.address, host.approvePort, deviceId, deviceName,
-                    onRetry = { attempt, of ->
-                        runOnUiThread {
-                            binding.statusText.textSize = 14f
-                            binding.statusText.text = "Reaching ${host.name}… (try $attempt of $of)\nThe Wi-Fi link is slow to answer."
-                        }
-                    },
-                ) { fingerprint ->
-                    val code = Sas.compute(deviceId, fingerprint)
-                    runOnUiThread {
+                val paired = PairFlow.pair(
+                    this@PairingActivity, host, deviceId,
+                    onStatus = { binding.statusText.textSize = 14f; binding.statusText.text = it },
+                    onCode = {
                         binding.statusText.textSize = 22f
-                        binding.statusText.text =
-                            "Click “Pair” on ${host.name} if it shows this code:\n\n$code"
-                    }
-                }
-                if (resp.accepted) {
-                    saveAndFinish(resp, host.name, host.address)
-                } else {
-                    fail(resp.errorMessage.ifEmpty { "Pairing was not approved" })
-                }
+                        binding.statusText.text = "Click “Pair” on ${host.name} if it shows this code:\n\n$it"
+                    },
+                )
+                paired(paired)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -203,6 +190,12 @@ class PairingActivity : AppCompatActivity() {
         }
     }
 
+    private fun paired(host: PairedHost) {
+        Toast.makeText(this, "Paired with ${host.name}", Toast.LENGTH_SHORT).show()
+        // Paired: ask what to do next (files or screen) instead of dropping back to a list.
+        com.vectorzero.nexus.transfer.HostActions.show(this, host) { finish() }
+    }
+
     private fun saveAndFinish(resp: nexus.pair.v1.PairServiceOuterClass.PairResponse, name: String, address: String) {
         HostStore.saveHost(
             this,
@@ -216,7 +209,12 @@ class PairingActivity : AppCompatActivity() {
             )
         )
         Toast.makeText(this, "Paired with $name", Toast.LENGTH_SHORT).show()
-        finish()
+        // Paired: ask what to do next (files or screen) instead of dropping back to a list.
+        com.vectorzero.nexus.transfer.HostActions.show(
+            this,
+            PairedHost(resp.hostDeviceId, name, address, resp.hostDeviceId, resp.hostCertPem, resp.authToken),
+        ) { finish() }
+        return
     }
 
     /** A readable reason: gRPC status plus the underlying cause (timeout, refused, TLS...). */
