@@ -1,6 +1,6 @@
 # ADR 0021: Moving files between the phone and a computer, and "send to a computer"
 
-Status: Accepted (host side verified; phone UI awaiting a device run, see "Verification")
+Status: Accepted (verified on a tablet; see "Verification")
 
 ## Context
 
@@ -38,5 +38,10 @@ pairing was a separate chore done before anything useful happened.
 
 - Host: `phone_style_upload_and_download_round_trip` (24 MiB in 256 KiB chunks, byte-for-byte, overwrite,
   stale clock refused) and `empty_file_upload_creates_the_file` in `storage_service.rs`.
-- App: JVM unit tests for the helpers. The screens and the service were built and unit-tested but NOT yet
-  exercised on a device.
+- Tablet (IN-101, Android 14): 100 MB sent and fetched byte-for-byte; a nested folder with an empty
+  folder both ways; overwrite of an existing file; approval pairing from the send screen (the PC logged the
+  request and the owner's approval before any folder was offered). Throughput was ~18 MB/s over an
+  `adb reverse` USB link, which is probably the link's limit, not the app's.
+- Found and fixed: a flapping Wi-Fi link timed out a call, so files now retry up to 4 times on
+  UNAVAILABLE / DEADLINE_EXCEEDED.
+- Not verified: speed on a stable Wi-Fi link, the Share sheet entry, cancelling mid-transfer.
