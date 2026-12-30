@@ -14,9 +14,11 @@ use crate::inject::Injector;
 /// Frames the send queue may hold (about 130 ms at 30 fps).
 const SEND_QUEUE_FRAMES: usize = 4;
 
-/// After this many consecutive idle ticks (about a second) a still screen is re-sent only
-/// every third tick instead of every tick, so an idle desktop costs almost nothing.
-const IDLE_FULL_RATE_TICKS: u32 = 30;
+/// A screen that has not changed is re-encoded only this often (every 15 ticks, about half a
+/// second at 30 fps): enough to keep a viewer's picture and keyframes fresh, without paying for an
+/// encode of a picture it already has. The compositor delivers frames only when something changes,
+/// so before this the host re-encoded the same picture about 15 times a second on a busy desktop.
+const KEEPALIVE_TICKS: u32 = 15;
 
 /// Stream host: captures the screen, encodes H.264, and serves
 /// the StreamService RPC to connected viewers.
@@ -24,6 +26,9 @@ pub struct StreamHost {
     capture: Arc<Mutex<ScreenCapture>>,
     encoder: Arc<Mutex<Encoder>>,
     injector: Arc<Mutex<Injector>>,
+    /// The last picture captured, kept between viewers so one that connects to a still screen
+    /// gets it at once instead of waiting for something to move.
+    last_frame: Arc<std::sync::Mutex<Option<CapturedFrame>>>,
 }
 
 /// The gRPC service implementation for the streaming host.
@@ -54,6 +59,7 @@ impl StreamService for StreamHostService {
         let encoder = self.host.encoder.clone();
         let capture = self.host.capture.clone();
         let injector = self.host.injector.clone();
+        let kept_frame = self.host.last_frame.clone();
 
         tokio::spawn(async move {
             // Metrics counters for observability (shared via Arc for cross-task access)
@@ -139,8 +145,8 @@ impl StreamService for StreamHostService {
                 let start = std::time::Instant::now();
                 let mut next_deadline = start + frame_interval;
                 let mut seq = 0u64;
-                let mut last_frame: Option<CapturedFrame> = None;
-                let mut idle_ticks = 0u32;
+                let mut last_frame: Option<CapturedFrame> = kept_frame.lock().unwrap().take();
+                let mut ticks_since_encode = 0u32;
 
                 // A viewer that just connected can only start on a keyframe.
                 encoder.request_keyframe();
@@ -170,14 +176,15 @@ impl StreamService for StreamHostService {
                     }
 
                     let capture_start = std::time::Instant::now();
+                    let mut fresh = false;
                     match capture.capture_frame() {
                         Ok(Some(f)) => {
                             last_frame = Some(f);
-                            idle_ticks = 0;
+                            fresh = true;
                             frames_captured.fetch_add(1, Ordering::Relaxed);
                         }
-                        // Unchanged screen: keep showing the previous picture (never black).
-                        Ok(None) => idle_ticks = idle_ticks.saturating_add(1),
+                        // Unchanged screen: the viewer keeps showing the previous picture.
+                        Ok(None) => {}
                         Err(e) => {
                             capture_errors.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!("capture failed: {e:#}");
@@ -191,11 +198,16 @@ impl StreamService for StreamHostService {
                     let Some(frame) = last_frame.as_ref() else {
                         continue;
                     };
-                    // A long-idle screen is re-sent at a third of the rate.
-                    if idle_ticks >= IDLE_FULL_RATE_TICKS && !idle_ticks.is_multiple_of(3) {
-                        continue;
-                    }
-                    if idle_ticks > 0 {
+                    // An unchanged picture is re-encoded only as a keepalive, and at once for a
+                    // viewer that has been sent nothing yet.
+                    if fresh {
+                        ticks_since_encode = 0;
+                    } else {
+                        ticks_since_encode += 1;
+                        if seq > 0 && ticks_since_encode < KEEPALIVE_TICKS {
+                            continue;
+                        }
+                        ticks_since_encode = 0;
                         frames_repeated.fetch_add(1, Ordering::Relaxed);
                     }
 
@@ -252,6 +264,8 @@ impl StreamService for StreamHostService {
                         }
                     }
                 }
+                // Keep the picture for the next viewer.
+                *kept_frame.lock().unwrap() = last_frame;
             });
             let _ = loop_task.await;
         });
@@ -281,5 +295,6 @@ pub async fn run_stream_host(
         capture: Arc::new(Mutex::new(capture)),
         encoder: Arc::new(Mutex::new(encoder)),
         injector: Arc::new(Mutex::new(injector)),
+        last_frame: Arc::new(std::sync::Mutex::new(None)),
     })
 }

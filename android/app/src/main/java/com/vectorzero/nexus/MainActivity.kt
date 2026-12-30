@@ -45,11 +45,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreateOptionsMenu(menu: android.view.Menu): Boolean {
-        menu.add(0, MENU_SHARE, 0, "Share this device")
+        menu.add(0, MENU_SEND, 0, "Send files to a computer")
+        menu.add(0, MENU_SHARE, 1, "Share this device")
         return true
     }
 
     override fun onOptionsItemSelected(item: android.view.MenuItem): Boolean {
+        if (item.itemId == MENU_SEND) {
+            startActivity(Intent(this, com.vectorzero.nexus.transfer.SendActivity::class.java))
+            return true
+        }
         if (item.itemId == MENU_SHARE) {
             startActivity(Intent(this, com.vectorzero.nexus.host.HostActivity::class.java))
             return true
@@ -90,6 +95,7 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val MENU_SHARE = 1
+        const val MENU_SEND = 2
     }
 
     private inner class HostAdapter : RecyclerView.Adapter<HostAdapter.Holder>() {
@@ -125,10 +131,7 @@ class MainActivity : AppCompatActivity() {
             holder.status.compoundDrawablePadding = 12
             holder.itemView.alpha = if (isOnline) 1f else 0.7f
             holder.itemView.setOnClickListener {
-                startActivity(
-                    Intent(this@MainActivity, StreamActivity::class.java)
-                        .putExtra(StreamActivity.EXTRA_HOST_ID, host.id)
-                )
+                com.vectorzero.nexus.transfer.HostActions.show(this@MainActivity, host)
             }
             holder.itemView.setOnLongClickListener {
                 unpair(host)

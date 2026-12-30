@@ -29,6 +29,8 @@ data class NearbyHost(
  */
 class NearbyHosts(context: Context, private val onChange: (List<NearbyHost>) -> Unit) {
 
+    private val prefs = context.getSharedPreferences("nexus_prefs", Context.MODE_PRIVATE)
+
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val main = Handler(Looper.getMainLooper())
     private val found = LinkedHashMap<String, NearbyHost>()
@@ -136,12 +138,17 @@ class NearbyHosts(context: Context, private val onChange: (List<NearbyHost>) -> 
         val merged = LinkedHashMap<String, NearbyHost>()
         for (h in found.values) merged[h.deviceId.ifEmpty { h.serviceName }] = h
         for (h in broadcastHosts) merged[h.deviceId.ifEmpty { h.serviceName }] = h
-        onChange(merged.values.toList())
+        // This device's own "Share this device" host announces itself too; it is not a computer to connect to.
+        val own = prefs.getString(OWN_HOST_ID, null)
+        onChange(merged.values.filter { own == null || it.deviceId != own })
     }
 
     companion object {
         private const val TAG = "NexusNearby"
         private const val SERVICE_TYPE = "_nexus._tcp."
         private const val DEFAULT_APPROVE_PORT = 50053
+
+        /** Preference key: the device id of this app's own host (see `HostService`). */
+        const val OWN_HOST_ID = "host_device_id"
     }
 }

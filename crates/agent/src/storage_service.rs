@@ -347,6 +347,113 @@ mod tests {
         Ok(out)
     }
 
+    /// The phone app's transfer pattern (ADR 0021): make the folders, upload in 256 KiB chunks,
+    /// download the whole file back in one request, and overwrite with a bumped clock.
+    #[tokio::test]
+    async fn phone_style_upload_and_download_round_trip() {
+        use nexus_proto::fs::v1::MkdirFileRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = client(dir.path()).await;
+        for p in ["/Received", "/Received/Trip"] {
+            c.mkdir_file(MkdirFileRequest {
+                path: p.into(),
+                clock: clock(1),
+                writer_device_id: "a".into(),
+            })
+            .await
+            .unwrap();
+        }
+
+        // 24 MiB so many chunks are in flight; content varies so a reorder would show.
+        let data: Vec<u8> = (0..24 * 1024 * 1024u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let upload = |bytes: &[u8], n: u64| {
+            let mut chunks = Vec::new();
+            for (i, part) in bytes.chunks(256 * 1024).enumerate() {
+                chunks.push(WriteFileChunk {
+                    path: if i == 0 {
+                        "/Received/Trip/video.bin".into()
+                    } else {
+                        String::new()
+                    },
+                    clock: if i == 0 { clock(n) } else { None },
+                    writer_device_id: if i == 0 { "a".into() } else { String::new() },
+                    data: part.to_vec(),
+                });
+            }
+            tokio_stream::iter(chunks)
+        };
+        let r = c
+            .write_file_stream(upload(&data, 1))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.result, write_file_response::Result::Applied as i32);
+
+        let got = read(&mut c, "/Received/Trip/video.bin", 0, data.len() as u64)
+            .await
+            .unwrap();
+        assert!(
+            got == data,
+            "downloaded bytes differ from what was uploaded"
+        );
+
+        // Sending the same name again with a newer clock replaces it.
+        let newer = vec![7u8; 1000];
+        let r = c
+            .write_file_stream(upload(&newer, 2))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.result, write_file_response::Result::Applied as i32);
+        assert_eq!(
+            read(&mut c, "/Received/Trip/video.bin", 0, 1000)
+                .await
+                .unwrap(),
+            newer
+        );
+
+        // An older clock is refused, and the newer file is untouched.
+        let r = c
+            .write_file_stream(upload(&data, 1))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.result, write_file_response::Result::Stale as i32);
+        assert_eq!(
+            read(&mut c, "/Received/Trip/video.bin", 0, 1000)
+                .await
+                .unwrap(),
+            newer
+        );
+    }
+
+    /// An empty file still arrives: the first chunk carries the path and no bytes.
+    #[tokio::test]
+    async fn empty_file_upload_creates_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = client(dir.path()).await;
+        let first = WriteFileChunk {
+            path: "empty.txt".into(),
+            clock: clock(1),
+            writer_device_id: "a".into(),
+            data: Vec::new(),
+        };
+        c.write_file_stream(tokio_stream::iter(vec![first]))
+            .await
+            .unwrap();
+        let st = c
+            .stat(StatRequest {
+                path: "empty.txt".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(st.found);
+        assert_eq!(st.entry.unwrap().size_bytes, 0);
+    }
+
     #[tokio::test]
     async fn streamed_write_then_chunked_ranged_reads() {
         let dir = tempfile::tempdir().unwrap();
