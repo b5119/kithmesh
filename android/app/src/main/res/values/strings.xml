@@ -10,7 +10,7 @@
     <string name="no_hosts_title">No hosts yet</string>
     <string name="no_hosts_body">Tap “Add host” to discover and pair with a Nexus host on your network.</string>
     <string name="host_avatar">Host</string>
-    <string name="unpair_confirmation">Unpair this host? You will need the pairing code to add it again.</string>
+    <string name="unpair_confirmation">Unpair this computer? You can pair it again any time: tap it and approve on its screen.</string>
     <string name="pairing_title">Add a host</string>
     <string name="pairing_subtitle">Tap your computer in the list below. It will ask you to confirm on its own screen, so there is no code to type.</string>
 <string name="discovered_hosts">Nearby hosts</string>

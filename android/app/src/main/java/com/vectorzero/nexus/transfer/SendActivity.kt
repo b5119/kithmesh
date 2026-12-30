@@ -171,7 +171,14 @@ class SendActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 working = false
                 status.textSize = 15f
-                status.text = "Not sent: ${e.message ?: e.javaClass.simpleName}"
+                android.util.Log.w("NexusSend", "send failed", e)
+                val root = generateSequence<Throwable>(e) { it.cause }.last()
+                val why = when {
+                    io.grpc.Status.fromThrowable(e).code == io.grpc.Status.Code.UNAVAILABLE ->
+                        "could not reach ${h.name}. Check that both are on the same Wi-Fi, then tap it again."
+                    else -> e.message ?: root.message ?: e.javaClass.simpleName
+                }
+                status.text = "Not sent: $why"
             } finally {
                 busy.visibility = View.INVISIBLE
             }

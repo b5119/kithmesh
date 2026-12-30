@@ -40,7 +40,7 @@ class TransferClient(host: PairedHost, private val myDeviceId: String) : AutoClo
     }
 
     fun list(path: String): List<FileEntry> =
-        blocking.withDeadlineAfter(15, TimeUnit.SECONDS)
+        blocking.withDeadlineAfter(CONTROL_DEADLINE_S, TimeUnit.SECONDS)
             .listDir(ListDirRequest.newBuilder().setPath(path).build())
             .entriesList
             .sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
@@ -51,7 +51,7 @@ class TransferClient(host: PairedHost, private val myDeviceId: String) : AutoClo
         for (segment in path.split('/').filter { it.isNotEmpty() }) {
             current = "$current/$segment"
             try {
-                blocking.withDeadlineAfter(15, TimeUnit.SECONDS).mkdirFile(
+                blocking.withDeadlineAfter(CONTROL_DEADLINE_S, TimeUnit.SECONDS).mkdirFile(
                     MkdirFileRequest.newBuilder().setPath(current)
                         .setClock(clockOf(mapOf(myDeviceId to 1L)))
                         .setWriterDeviceId(myDeviceId).build()
@@ -67,7 +67,7 @@ class TransferClient(host: PairedHost, private val myDeviceId: String) : AutoClo
      * progress bar can follow it. @return what the host did with it.
      */
     fun upload(path: String, input: InputStream, onBytes: (Long) -> Unit): UploadOutcome {
-        val existing = blocking.withDeadlineAfter(15, TimeUnit.SECONDS)
+        val existing = blocking.withDeadlineAfter(CONTROL_DEADLINE_S, TimeUnit.SECONDS)
             .stat(StatRequest.newBuilder().setPath(path).build())
         val counters = HashMap<String, Long>()
         if (existing.found) counters.putAll(existing.clock.countersMap)
@@ -165,6 +165,7 @@ class TransferClient(host: PairedHost, private val myDeviceId: String) : AutoClo
 
     private companion object {
         const val CHUNK = 256 * 1024
+        const val CONTROL_DEADLINE_S = 30L
         const val DOWNLOAD_DEADLINE_S = 6 * 60 * 60L
     }
 }

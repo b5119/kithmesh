@@ -128,13 +128,15 @@ class TransferService : Service() {
         for (d in dirs) client.mkdirs(d)
         runPool(items.size, items.sumOf { it.size }) { i, progress ->
             val item = items[i]
-            contentResolver.openInputStream(item.uri)?.use { input ->
-                val outcome = client.upload(item.remote, input, progress)
-                if (!outcome.kept) {
-                    note("${item.remote.substringAfterLast('/')}: the computer already had a newer version" +
-                        if (outcome.conflictPath.isNotEmpty()) " — yours is saved as ${outcome.conflictPath}" else "")
-                }
-            } ?: throw IOException("cannot open ${item.uri}")
+            withRetries(progress) { count ->
+                contentResolver.openInputStream(item.uri)?.use { input ->
+                    val outcome = client.upload(item.remote, input, count)
+                    if (!outcome.kept) {
+                        note("${item.remote.substringAfterLast('/')}: the computer already had a newer version" +
+                            if (outcome.conflictPath.isNotEmpty()) " — yours is saved as ${outcome.conflictPath}" else "")
+                    }
+                } ?: throw IOException("cannot open ${item.uri}")
+            }
         }
     }
 
@@ -184,17 +186,19 @@ class TransferService : Service() {
             val f = fetches[i]
             val mime = MimeTypeMap.getSingleton()
                 .getMimeTypeFromExtension(f.name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
-            val target = DocumentsContract.createDocument(contentResolver, f.parent, mime, f.name)
-                ?: throw IOException("cannot create ${f.name} in the chosen folder")
-            try {
-                contentResolver.openOutputStream(target)?.use { out ->
-                    val got = client.download(f.remote, f.size, out, progress)
-                    if (f.size > 0 && got != f.size) throw IOException("${f.name}: expected ${f.size} bytes, got $got")
-                } ?: throw IOException("cannot write ${f.name}")
-            } catch (e: Exception) {
-                // A half-written file is worse than none.
-                try { DocumentsContract.deleteDocument(contentResolver, target) } catch (_: Exception) {}
-                throw e
+            withRetries(progress) { count ->
+                val target = DocumentsContract.createDocument(contentResolver, f.parent, mime, f.name)
+                    ?: throw IOException("cannot create ${f.name} in the chosen folder")
+                try {
+                    contentResolver.openOutputStream(target)?.use { out ->
+                        val got = client.download(f.remote, f.size, out, count)
+                        if (f.size > 0 && got != f.size) throw IOException("${f.name}: expected ${f.size} bytes, got $got")
+                    } ?: throw IOException("cannot write ${f.name}")
+                } catch (e: Exception) {
+                    // A half-written file is worse than none (a retry starts from a clean one).
+                    try { DocumentsContract.deleteDocument(contentResolver, target) } catch (_: Exception) {}
+                    throw e
+                }
             }
         }
     }
@@ -235,6 +239,28 @@ class TransferService : Service() {
     }
 
     // ---- shared -----------------------------------------------------------------------------
+
+    /**
+     * Runs one file's transfer, retrying when the network hiccups (UNAVAILABLE / DEADLINE_EXCEEDED are what a
+     * sleeping or flapping Wi-Fi radio looks like). Bytes counted by a failed attempt are taken back so the
+     * progress bar never overshoots.
+     */
+    private fun withRetries(progress: (Long) -> Unit, attempt: ((Long) -> Unit) -> Unit) {
+        var tries = 0
+        while (true) {
+            var counted = 0L
+            try {
+                attempt { n -> counted += n; progress(n) }
+                return
+            } catch (e: Exception) {
+                val code = (e as? io.grpc.StatusRuntimeException)?.status?.code
+                val transient = code == io.grpc.Status.Code.UNAVAILABLE || code == io.grpc.Status.Code.DEADLINE_EXCEEDED
+                if (!transient || ++tries >= ATTEMPTS || TransferState.cancelRequested) throw e
+                progress(-counted)
+                Thread.sleep(1500L * tries)
+            }
+        }
+    }
 
     /** Runs [count] file jobs, [PARALLEL] at a time, keeping the progress numbers current. */
     private fun runPool(count: Int, totalBytes: Long, task: (Int, (Long) -> Unit) -> Unit) {
@@ -288,6 +314,7 @@ class TransferService : Service() {
         private const val CHANNEL = "transfers"
         private const val NOTIF_ID = 42
         private const val PARALLEL = 3
+        private const val ATTEMPTS = 4
         const val ACTION_CANCEL = "com.vectorzero.nexus.CANCEL_TRANSFER"
 
         fun start(context: Context, job: TransferJob) {
